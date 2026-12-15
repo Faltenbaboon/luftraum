@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F4F2EE">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Luftraum — Schreibtisch Flugdisplay</title>
+
+  <!-- FOUC Prevention: apply initial day/night theme before CSS paints -->
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('luftraum_settings_v1');
+        var s = raw ? JSON.parse(raw) : {};
+        var mode = s.nightMode || 'auto';
+        var isNight = false;
+        if (mode === 'night') {
+          isNight = true;
+        } else if (mode === 'auto') {
+          var startStr = s.nightStart || '22:30';
+          var endStr = s.nightEnd || '06:30';
+          var p = function (str) {
+            var parts = str.split(':');
+            return (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
+          };
+          var now = new Date();
+          var cur = now.getHours() * 60 + now.getMinutes();
+          var st = p(startStr);
+          var en = p(endStr);
+          isNight = st < en ? (cur >= st && cur < en) : (cur >= st || cur < en);
+        }
+        document.documentElement.dataset.theme = isNight ? 'night' : 'day';
+        var csMeta = document.querySelector('meta[name="color-scheme"]');
+        if (csMeta) csMeta.content = isNight ? 'dark' : 'light';
+        var tcMeta = document.querySelector('meta[name="theme-color"]');
+        if (tcMeta) tcMeta.content = isNight ? '#0B0B0B' : '#F4F2EE';
+      } catch (_e) {
+        document.documentElement.dataset.theme = 'day';
+      }
+    })();
+  </script>
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <!-- Hidden top-left triple-tap zone -->
+  <div id="secret-tap-zone" class="secret-tap-zone" aria-hidden="true"></div>
+
+  <!-- Subtle top-right corner controls (Power Standby + Setup) -->
+  <div id="corner-controls" class="corner-controls">
+    <button
+      type="button"
+      id="power-trigger-btn"
+      class="corner-icon-btn power-trigger-btn"
+      aria-label="Standby-Modus (Tippen zur Bestätigung oder 1,1s gedrückt halten)"
+      title="Standby / Display ausschalten (Tippen oder 1,1s halten)"
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <path d="M12 3v7"></path>
+        <path d="M17.66 6.34a8 8 0 1 1-11.32 0"></path>
+      </svg>
+    </button>
+    <button
+      type="button"
+      id="setup-trigger-btn"
+      class="corner-icon-btn setup-trigger-btn"
+      command="show-modal"
+      commandfor="setup-dialog"
+      aria-label="Einstellungen öffnen (oder 3x oben links tippen)"
+      title="Einstellungen (oder 3× oben links tippen)"
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true">
+        <line x1="4" y1="6" x2="20" y2="6"></line>
+        <circle cx="9" cy="6" r="2" fill="currentColor"></circle>
+        <line x1="4" y1="12" x2="20" y2="12"></line>
+        <circle cx="15" cy="12" r="2" fill="currentColor"></circle>
+        <line x1="4" y1="18" x2="20" y2="18"></line>
+        <circle cx="10" cy="18" r="2" fill="currentColor"></circle>
+      </svg>
+    </button>
+  </div>
+
+  <main id="app-stage" class="app-stage" tabindex="-1">
+    <!-- ZUSTAND A: Flugzeug im Radius -->
+    <section id="view-active" class="view-active" aria-label="Aktives Flugzeug im Radius" hidden>
+      <div class="active-grid">
+        <!-- Linke Spalte (~58%) -->
+        <div class="col-left">
+          <header class="flight-status-row">
+            <div class="status-left">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="live-source-tag" class="live-source-tag">LIVE</span>
+              <span class="status-sep" aria-hidden="true">/</span>
+              <span id="phase-badge" class="phase-badge">CLIMB</span>
+              <span id="phase-label-de" class="phase-sub">STEIGFLUG</span>
+            </div>
+            <div class="status-right">
+              <span id="airspace-label-active" class="airspace-tag">KEGELGASSE</span>
+            </div>
+          </header>
+
+          <section id="route-hero" class="route-hero" aria-label="Flugroute">
+            <div id="route-known-block" class="route-known-block">
+              <div class="endpoint endpoint--origin">
+                <span id="origin-iata" class="iata-code flap-board" aria-label="VIE"></span>
+                <span id="origin-city" class="city-name">Wien</span>
+              </div>
+
+              <div class="flight-path-viz" aria-hidden="true">
+                <svg class="path-svg" viewBox="0 0 420 68" preserveAspectRatio="xMidYMid meet">
+                  <line x1="14" y1="50" x2="406" y2="50" class="path-baseline"></line>
+                  <path id="path-arc" d="M 14 50 Q 210 6 406 50" class="path-arc"></path>
+                  <circle cx="14" cy="50" r="3.6" class="path-node"></circle>
+                  <circle cx="406" cy="50" r="3.6" class="path-node"></circle>
+                  <g id="path-plane-marker" transform="translate(210, 28)">
+                    <path d="M 13 0 L 8 -1.6 L 2.5 -1.8 L -3.5 -11.5 L -5.8 -11.5 L -2.6 -1.8 L -7.6 -1.4 L -11 -5.2 L -12.8 -5.2 L -10.8 0 L -12.8 5.2 L -11 5.2 L -7.6 1.4 L -2.6 1.8 L -5.8 11.5 L -3.5 11.5 L 2.5 1.8 L 8 1.6 Z" class="path-marker-plane"></path>
+                  </g>
+                </svg>
+                <span id="route-arrow-label" class="route-arrow-label">DIREKTFLUG</span>
+              </div>
+
+              <div class="endpoint endpoint--dest">
+                <span id="dest-iata" class="iata-code flap-board" aria-label="LHR"></span>
+                <span id="dest-city" class="city-name">London</span>
+              </div>
+            </div>
+
+            <div id="route-unknown-block" class="route-unknown-block" hidden>
+              <span id="unknown-headline" class="iata-code flap-board flap-board--compact" aria-label="AUA451"></span>
+              <div class="unknown-meta">
+                <span id="unknown-sub" class="city-name">Route nicht hinterlegt · Lokaler Überflug</span>
+              </div>
+            </div>
+          </section>
+
+          <figure class="photo-slot">
+            <div class="photo-frame">
+              <img
+                id="aircraft-photo"
+                class="aircraft-photo"
+                alt="Flugzeugaufnahme"
+                decoding="async"
+                referrerpolicy="no-referrer"
+                hidden
+              >
+              <div id="aircraft-fallback" class="aircraft-fallback">
+                <!-- Minimalist Swiss Aviation Vector Silhouette -->
+                <svg id="aircraft-svg-silhouette" class="aircraft-silhouette" viewBox="0 0 320 180" aria-hidden="true">
+                  <line x1="20" y1="138" x2="300" y2="138" class="sil-grid-line"></line>
+                  <line x1="160" y1="22" x2="160" y2="158" class="sil-grid-line"></line>
+                  <circle cx="160" cy="90" r="54" class="sil-radar-ring"></circle>
+                  <!-- Clean side-profile airliner silhouette -->
+                  <path
+                    id="silhouette-path"
+                    class="sil-body"
+                    d="M 52 96 L 72 60 L 89 60 L 83 89 L 138 89 L 166 86 L 234 86 C 254 86 268 92 272 98 C 266 103 252 105 234 105 L 176 105 L 138 124 L 116 124 L 132 105 L 82 105 L 64 114 L 54 114 L 62 103 Z"
+                  ></path>
+                  <ellipse cx="164" cy="110" rx="14" ry="6.5" class="sil-engine"></ellipse>
+                </svg>
+                <span id="fallback-type-tag" class="fallback-type-tag">SILHOUETTE</span>
+              </div>
+              <figcaption id="photo-credit" class="photo-credit" hidden>
+                <a id="photo-credit-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+              </figcaption>
+            </div>
+          </figure>
+        </div>
+
+        <!-- Rechte Spalte (~42%) -->
+        <aside class="col-right" aria-label="Flugtelemetrie">
+          <dl class="telemetry-grid">
+            <div class="tel-cell">
+              <dt class="tel-label">FLUG / AIRLINE</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-flight" class="tel-primary">OS 451</strong>
+                <span id="tel-airline" class="tel-secondary">Austrian Airlines</span>
+              </dd>
+            </div>
+
+            <div class="tel-cell">
+              <dt class="tel-label">FLUGZEUG / REG</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-type" class="tel-primary">A320</strong>
+                <span id="tel-reg" class="tel-secondary">OE-LBZ</span>
+              </dd>
+            </div>
+
+            <div class="tel-cell">
+              <dt class="tel-label">HÖHE / V-RATE</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-alt" class="tel-primary">1.840 m</strong>
+                <span id="tel-vrate" class="tel-secondary">▲ +11,4 m/s</span>
+              </dd>
+            </div>
+
+            <div class="tel-cell">
+              <dt class="tel-label">GESCHWINDIGKEIT</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-speed" class="tel-primary">518 km/h</strong>
+                <span id="tel-track" class="tel-secondary">HDG 294°</span>
+              </dd>
+            </div>
+
+            <div class="tel-cell">
+              <dt class="tel-label">DISTANZ / PEILUNG</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-dist" class="tel-primary">1,4 km ↗ NO</strong>
+                <span id="tel-bearing" class="tel-secondary">43° PEILUNG</span>
+              </dd>
+            </div>
+
+            <div class="tel-cell">
+              <dt class="tel-label">SQUAWK / ICAO-HEX</dt>
+              <dd class="tel-value-group">
+                <strong id="tel-squawk" class="tel-primary">1000</strong>
+                <span id="tel-hex" class="tel-secondary">HEX 4408DF</span>
+              </dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+
+      <!-- Untere Statusleiste (Rotation / Status) -->
+      <footer id="active-footer" class="status-footer">
+        <div class="footer-left">
+          <div id="rotation-pills" class="rotation-pills" aria-label="Flugzeuge im Radius"></div>
+          <span id="single-flight-meta" class="footer-meta"></span>
+        </div>
+        <div class="footer-right">
+          <button type="button" id="demo-to-quiet-btn" class="demo-chip" hidden>QUIET SKY TESTEN</button>
+          <span id="radar-status-text" class="footer-meta">RADIUS 5 KM</span>
+          <span id="wake-badge" class="wake-badge" title="Screen Wake Lock">DISPLAY WACH</span>
+        </div>
+        <div id="rotation-progress" class="rotation-progress" aria-hidden="true"></div>
+      </footer>
+    </section>
+
+    <!-- ZUSTAND B: Quiet Sky / 0 Flüge -->
+    <section id="view-quiet" class="view-quiet" aria-label="Ruhiger Luftraum">
+      <header class="quiet-header">
+        <div class="quiet-header-left">
+          <span id="airspace-label-quiet" class="airspace-tag">KEGELGASSE</span>
+          <span class="status-sep" aria-hidden="true">/</span>
+          <span class="quiet-badge">
+            <span class="quiet-dot" aria-hidden="true"></span>
+            QUIET SKY · 0 FLÜGE
+          </span>
+        </div>
+        <div class="quiet-header-right">
+          <span id="quiet-filter-note" class="quiet-filter-note"></span>
+          <span id="quiet-connection-note" class="quiet-filter-note" hidden></span>
+          <span id="wake-badge-quiet" class="wake-badge" title="Screen Wake Lock" hidden>WAKE STANDBY</span>
+          <button type="button" id="demo-to-active-btn" class="demo-chip" hidden>DEMO · FLÜGE ANZEIGEN</button>
+        </div>
+      </header>
+
+      <div class="quiet-center">
+        <div class="clock-block">
+          <time id="quiet-clock" class="quiet-clock">
+            <span id="clock-hm">12:00</span><span id="clock-sec" class="quiet-seconds">:00</span>
+          </time>
+          <p id="quiet-date" class="quiet-date">Montag, 14. Dezember 2026</p>
+        </div>
+      </div>
+
+      <footer class="last-flight-bar" aria-label="Letzter Überflug">
+        <span class="last-flight-heading">LETZTER ÜBERFLUG</span>
+        <div id="last-flight-content" class="last-flight-content" hidden>
+          <div class="mini-thumb-wrap">
+            <img id="last-thumb-img" class="mini-thumb-img" alt="Letztes Flugzeug" decoding="async" referrerpolicy="no-referrer" hidden>
+            <svg id="last-thumb-svg" class="mini-thumb-svg" viewBox="0 0 80 45" aria-hidden="true">
+              <path d="M 14 25 L 19 16 L 24 16 L 22 23 L 36 23 L 43 22 L 60 22 C 64 22 68 23.5 69 25 C 67 26.5 63 27 60 27 L 45 27 L 36 32 L 30 32 L 34 27 L 22 27 L 17 29.5 L 15 29.5 L 17 27 Z" fill="currentColor"></path>
+            </svg>
+          </div>
+          <strong id="last-flight-num" class="lf-mono">OS 451</strong>
+          <span id="last-flight-type" class="lf-meta">A320 · OE-LBZ</span>
+          <span id="last-flight-route" class="lf-route">VIE → LHR</span>
+          <time id="last-flight-time" class="lf-time">—</time>
+        </div>
+        <p id="last-flight-empty" class="last-flight-empty">Warte auf ersten Überflug im Radius …</p>
+      </footer>
+    </section>
+  </main>
+
+  <!-- Soft-Off / Standby Overlay (#000000 Blackout) -->
+  <section id="standby-overlay" class="standby-overlay" aria-label="Standby-Modus" tabindex="-1" hidden>
+    <button
+      type="button"
+      id="standby-wake-btn"
+      class="standby-wake-btn"
+      aria-label="Display wieder einschalten"
+      title="Display einschalten (oder 5× tippen)"
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <path d="M12 3v7"></path>
+        <path d="M17.66 6.34a8 8 0 1 1-11.32 0"></path>
+      </svg>
+    </button>
+    <div class="standby-hint-group">
+      <p id="standby-status-label" class="standby-hint">STANDBY · 5× TIPPEN</p>
+    </div>
+  </section>
+
+  <!-- Standby Confirmation Modal (<dialog> mit light-dismiss) -->
+  <dialog id="power-dialog" class="power-dialog" closedby="any" aria-labelledby="power-dialog-title">
+    <form id="power-form" class="power-form" method="dialog">
+      <p class="setup-eyebrow">LUFTRAUM STANDBY</p>
+      <h1 id="power-dialog-title" class="power-dialog-title">Display in Standby versetzen?</h1>
+      <p class="power-dialog-desc">Stoppt Live-Abfragen und schaltet auf Schwarz. 5× Tippen oder das Power-Icon weckt die Anzeige wieder auf (ohne „Aktiv lassen“ schläft das Gerät nach dem System-Timeout).</p>
+      <div class="power-dialog-actions">
+        <button type="submit" value="cancel" class="btn-secondary" autofocus>Abbrechen</button>
+        <button type="submit" value="standby" class="btn-primary">Standby</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Verstecktes Setup-Menü (natives <dialog> mit light-dismiss) -->
+  <dialog id="setup-dialog" class="setup-dialog" closedby="any" aria-labelledby="setup-title">
+    <form id="setup-form" class="setup-form" method="dialog">
+      <header class="setup-header">
+        <div>
+          <p class="setup-eyebrow">LUFTRAUM KONFIGURATION</p>
+          <h1 id="setup-title" class="setup-title">Display-Einstellungen</h1>
+        </div>
+        <button type="button" id="close-setup-btn" class="icon-close-btn" aria-label="Einstellungen schließen">✕</button>
+      </header>
+
+      <div class="setup-grid">
+        <!-- Standort -->
+        <fieldset class="setup-group">
+          <legend>Standort &amp; Luftraum</legend>
+          <div class="field-row">
+            <label for="opt-location-name">Standort-Name</label>
+            <input id="opt-location-name" type="text" maxlength="28" placeholder="Kegelgasse" required>
+          </div>
+          <div class="field-split">
+            <div class="field-row">
+              <label for="opt-lat">Breitengrad (Lat)</label>
+              <input id="opt-lat" type="number" step="0.0001" min="-90" max="90" required>
+            </div>
+            <div class="field-row">
+              <label for="opt-lon">Längengrad (Lon)</label>
+              <input id="opt-lon" type="number" step="0.0001" min="-180" max="180" required>
+            </div>
+          </div>
+          <div class="field-inline-actions">
+            <button type="button" id="use-gps-btn" class="btn-chip">GPS nutzen</button>
+            <button type="button" id="preset-vienna-btn" class="btn-chip">Kegelgasse Standard</button>
+            <span id="gps-status-msg" class="field-hint" aria-live="polite"></span>
+          </div>
+        </fieldset>
+
+        <!-- Radius & Filter -->
+        <fieldset class="setup-group">
+          <legend>Radius &amp; Filter</legend>
+          <div class="field-row">
+            <label for="opt-radius-km">
+              Suchradius (km)
+              <span id="radius-nm-hint" class="label-hint">≈ 2,7 nm</span>
+            </label>
+            <input id="opt-radius-km" type="number" min="1" max="200" step="1" required>
+          </div>
+          <label class="switch-row">
+            <span class="switch-text">
+              <strong>Reiseflughöhe (&gt; 5.000 m) ausblenden</strong>
+              <small>Zeigt nur tiefere An- und Abflüge</small>
+            </span>
+            <input id="opt-hide-cruise" type="checkbox" switch>
+          </label>
+          <div class="field-row">
+            <span class="field-caption">Einheiten</span>
+            <div class="segmented-control" role="radiogroup" aria-label="Einheiten">
+              <label class="seg-option">
+                <input type="radio" name="units" value="metric">
+                <span>Metrisch (m, km/h, km)</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="units" value="aviation">
+                <span>Aviation (ft, kt, nm)</span>
+              </label>
+            </div>
+          </div>
+        </fieldset>
+
+        <!-- Nachtmodus -->
+        <fieldset class="setup-group">
+          <legend>Nachtmodus</legend>
+          <div class="field-row">
+            <span class="field-caption">Darstellung</span>
+            <div class="segmented-control" role="radiogroup" aria-label="Nachtmodus">
+              <label class="seg-option">
+                <input type="radio" name="nightMode" value="auto">
+                <span>Auto</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="nightMode" value="day">
+                <span>Tag</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="nightMode" value="night">
+                <span>Nacht</span>
+              </label>
+            </div>
+          </div>
+          <div class="field-split">
+            <div class="field-row">
+              <label for="opt-night-start">Nacht ab</label>
+              <input id="opt-night-start" type="time" required>
+            </div>
+            <div class="field-row">
+              <label for="opt-night-end">Nacht bis</label>
+              <input id="opt-night-end" type="time" required>
+            </div>
+          </div>
+        </fieldset>
+
+        <!-- Demo-Modus -->
+        <fieldset class="setup-group">
+          <legend>Demo &amp; Vorschau</legend>
+          <label class="switch-row">
+            <span class="switch-text">
+              <strong>Demo-Modus aktivieren</strong>
+              <small>2 Wiener Testflüge (A320 VIE→LHR &amp; B777 DXB→VIE)</small>
+            </span>
+            <input id="opt-demo-mode" type="checkbox" switch>
+          </label>
+          <div class="field-row" id="demo-state-group">
+            <span class="field-caption">Demo-Ansicht</span>
+            <div class="segmented-control" role="radiogroup" aria-label="Demo-Ansicht">
+              <label class="seg-option">
+                <input type="radio" name="demoView" value="active">
+                <span>Zustand A (Flüge)</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="demoView" value="quiet">
+                <span>Zustand B (Quiet Sky)</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="demoView" value="cycle">
+                <span>Auto A ↔ B</span>
+              </label>
+            </div>
+          </div>
+        </fieldset>
+
+        <!-- Optionale API-Erweiterung (falls Browser-CORS oder API-Key nötig) -->
+        <details class="setup-advanced">
+          <summary>Erweitert: Cloudflare Worker-Proxy / API-Key</summary>
+          <div class="setup-advanced-body">
+            <div class="field-row">
+              <label for="opt-cors-proxy">Cloudflare Worker Basis-URL (z. B. eigener adsb.lol-Proxy)</label>
+              <input id="opt-cors-proxy" type="url" placeholder="https://luftraum-adsb-proxy.example.workers.dev">
+            </div>
+            <div class="field-row">
+              <label for="opt-api-key">Optionaler airplanes.live X-API-Key</label>
+              <input id="opt-api-key" type="text" placeholder="Optional für feeder-only v2/point">
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <footer class="setup-footer">
+        <span class="setup-footnote">Tipp: 3× schnell oben links tippen öffnet dieses Menü jederzeit.</span>
+        <div class="setup-actions">
+          <button type="button" id="clear-cache-btn" class="btn-secondary">Cache leeren</button>
+          <button type="submit" value="save" class="btn-primary">Speichern &amp; Schließen</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

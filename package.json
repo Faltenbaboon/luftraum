@@ -1,0 +1,13 @@
+{
+  "name": "luftraum-flight-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev-local.mjs",
+    "dev:web": "node scripts/dev-local.mjs --web-only",
+    "dev:worker": "node scripts/dev-local.mjs --worker-only",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  }
+}

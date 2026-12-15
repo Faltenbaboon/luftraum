@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "luftraum-adsb-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.01
+    }
+  },
+  "vars": {
+    // Allowed CORS origins (scheme + host + optional port, no paths).
+    "ALLOWED_ORIGINS": "http://localhost:8080,http://127.0.0.1:8080,http://localhost:4173,http://127.0.0.1:4173,https://faltenbaboon.github.io",
+    "UPSTREAM_TIMEOUT_MS": "8000"
+  }
+}

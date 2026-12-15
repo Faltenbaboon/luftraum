@@ -1,0 +1,948 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createProxyHandler } from '../worker/src/index.ts';
+import {
+  createBrowserHarness,
+  createServiceWorkerHarness
+} from './helpers/browser-harness.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKSPACE_ROOT = path.resolve(__dirname, '..');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png'
+};
+
+function listenServer(server, port = 0, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const addr = server.address();
+      resolve({ server, port: addr.port, url: `http://${host}:${addr.port}` });
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+function closeServer(server) {
+  if (!server) return Promise.resolve();
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+async function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      let relPath = decodeURIComponent(reqUrl.pathname);
+      if (relPath === '/') relPath = '/index.html';
+      const resolved = path.resolve(WORKSPACE_ROOT, `.${relPath}`);
+      if (!resolved.startsWith(WORKSPACE_ROOT + path.sep) && resolved !== WORKSPACE_ROOT) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      const data = await fs.readFile(resolved);
+      const ext = path.extname(resolved).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-store'
+      });
+      res.end(data);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+    }
+  });
+  return listenServer(server, 0, '127.0.0.1');
+}
+
+function startMockAdsbServer(getHandler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, headers: req.headers });
+    const handler = getHandler();
+    handler(req, res);
+  });
+  return listenServer(server, 0, '127.0.0.1').then((info) => ({ ...info, requests }));
+}
+
+function startWorkerServer({ upstreamOrigin, allowedOriginsProvider, port = 0 }) {
+  const handler = createProxyHandler({ upstreamOrigin });
+  const server = http.createServer(async (req, res) => {
+    try {
+      const addr = server.address();
+      const targetUrl = new URL(req.url || '/', `http://127.0.0.1:${addr.port}`);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else if (v !== undefined) {
+          headers.set(k, v);
+        }
+      }
+      const webReq = new Request(targetUrl.toString(), {
+        method: req.method,
+        headers
+      });
+      const allowedOrigins = typeof allowedOriginsProvider === 'function'
+        ? allowedOriginsProvider()
+        : allowedOriginsProvider;
+      const webRes = await handler(webReq, {
+        ALLOWED_ORIGINS: allowedOrigins,
+        UPSTREAM_TIMEOUT_MS: '5000'
+      });
+      const resHeaders = {};
+      for (const [k, v] of webRes.headers.entries()) {
+        resHeaders[k] = v;
+      }
+      res.writeHead(webRes.status, resHeaders);
+      if (webRes.status === 204 || webRes.status === 205 || webRes.status === 304) {
+        res.end();
+        return;
+      }
+      const buf = Buffer.from(await webRes.arrayBuffer());
+      res.end(buf);
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Internal error' }));
+    }
+  });
+  return listenServer(server, port, '127.0.0.1');
+}
+
+const FLIGHT_POLL_1 = {
+  ac: [
+    {
+      hex: '4408df',
+      flight: 'AUA451  ',
+      r: 'OE-LBZ',
+      t: 'A320',
+      desc: 'Airbus A320-214',
+      alt_baro: 6040,
+      baro_rate: 2240,
+      gs: 280,
+      track: 294,
+      squawk: '1000',
+      category: 'A3',
+      lat: 48.2174,
+      lon: 16.3876
+    }
+  ],
+  msg: 'No error',
+  now: 1734177342000
+};
+
+const FLIGHT_POLL_2 = {
+  ac: [
+    {
+      hex: '896210',
+      flight: 'UAE127  ',
+      r: 'A6-EGO',
+      t: 'B77W',
+      desc: 'Boeing 777-300ER',
+      alt_baro: 3020,
+      baro_rate: -810,
+      gs: 168,
+      track: 308,
+      squawk: '3412',
+      category: 'A5',
+      lat: 48.1877,
+      lon: 16.3453
+    }
+  ],
+  msg: 'No error',
+  now: 1734177354000
+};
+
+test('E2E: web app polls local Worker proxy at 12s interval and renders live aircraft without CORS/runtime errors', async (t) => {
+  let pollResponse = FLIGHT_POLL_1;
+  const mockAdsb = await startMockAdsbServer(() => (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(pollResponse));
+  });
+  t.after(() => closeServer(mockAdsb.server));
+
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const workerSrv = await startWorkerServer({
+    upstreamOrigin: mockAdsb.url,
+    allowedOriginsProvider: pageOrigin
+  });
+  t.after(() => closeServer(workerSrv.server));
+
+  const [htmlRes, appRes] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`),
+    fetch(`${pageOrigin}/app.js`)
+  ]);
+  assert.equal(htmlRes.status, 200);
+  assert.equal(appRes.status, 200);
+  const html = await htmlRes.text();
+  const appCode = await appRes.text();
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=${encodeURIComponent(workerSrv.url)}`
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+
+  // Verify 12s radar polling interval is registered
+  const pollIntervals = harness.intervals.filter((i) => !i.cleared && i.delay === 12000);
+  assert.equal(pollIntervals.length, 1, 'should register 12000ms radar polling interval');
+
+  // Verify initial poll hit Worker proxy with Origin and passed CORS
+  const workerFetches1 = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
+  assert.equal(workerFetches1.length, 1);
+  assert.equal(workerFetches1[0].url, `${workerSrv.url}/v2/point/48.2077/16.3937/3`);
+  assert.equal(workerFetches1[0].originHeaderSent, pageOrigin);
+  assert.equal(workerFetches1[0].status, 200);
+  assert.equal(workerFetches1[0].acao, pageOrigin);
+  assert.equal(workerFetches1[0].corsOk, true);
+
+  // Verify offline stubbing intercepted external enrichment APIs cleanly
+  const externalFetches = harness.fetchLog.filter((f) => f.stubbed);
+  assert.ok(externalFetches.length >= 2, 'adsbdb and planespotters calls should be stubbed offline');
+
+  // Verify DOM updates for Poll #1 (Vienna AUA451)
+  assert.equal(harness.runtimeErrors.length, 0);
+  assert.equal(harness.getElementById('view-active').hidden, false);
+  assert.equal(harness.getElementById('view-quiet').hidden, true);
+  assert.equal(harness.getElementById('tel-flight').textContent, 'AUA451');
+  assert.equal(harness.getElementById('tel-type').textContent, 'A320');
+  assert.equal(harness.getElementById('tel-reg').textContent, 'OE-LBZ');
+  assert.equal(harness.getElementById('tel-hex').textContent, 'HEX 4408DF');
+
+  // Switch mock upstream payload for Poll #2 and trigger 12s interval tick
+  pollResponse = FLIGHT_POLL_2;
+  await harness.triggerInterval(12000);
+
+  const workerFetches2 = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
+  assert.equal(workerFetches2.length, 2);
+  assert.equal(workerFetches2[1].corsOk, true);
+  assert.equal(mockAdsb.requests.length, 2);
+  assert.equal(mockAdsb.requests[1].url, '/v2/point/48.2077/16.3937/3');
+
+  assert.equal(harness.getElementById('tel-flight').textContent, 'UAE127');
+  assert.equal(harness.getElementById('tel-type').textContent, 'B77W');
+  assert.equal(harness.getElementById('tel-reg').textContent, 'A6-EGO');
+  assert.equal(harness.getElementById('tel-hex').textContent, 'HEX 896210');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: omitting ?proxy= on localhost resolves default http://127.0.0.1:8787 proxy automatically', async (t) => {
+  const mockAdsb = await startMockAdsbServer(() => (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(FLIGHT_POLL_1));
+  });
+  t.after(() => closeServer(mockAdsb.server));
+
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  let workerSrv;
+  let redirectPort8787 = false;
+
+  try {
+    workerSrv = await startWorkerServer({
+      upstreamOrigin: mockAdsb.url,
+      allowedOriginsProvider: pageOrigin,
+      port: 8787
+    });
+  } catch (err) {
+    if (err?.code !== 'EADDRINUSE') throw err;
+    // Port 8787 is already occupied on host; bind ephemeral Worker and forward 127.0.0.1:8787 to it
+    redirectPort8787 = true;
+    workerSrv = await startWorkerServer({
+      upstreamOrigin: mockAdsb.url,
+      allowedOriginsProvider: pageOrigin,
+      port: 0
+    });
+  }
+  t.after(() => closeServer(workerSrv.server));
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html`,
+    interceptFetch: redirectPort8787
+      ? async (reqUrl, init, logEntry) => {
+          const parsed = new URL(reqUrl);
+          if (parsed.origin === 'http://127.0.0.1:8787') {
+            logEntry.originHeaderSent = pageOrigin;
+            const forwarded = await fetch(`${workerSrv.url}${parsed.pathname}${parsed.search}`, {
+              method: init.method || 'GET',
+              headers: { Origin: pageOrigin },
+              signal: init.signal
+            });
+            logEntry.acao = forwarded.headers.get('access-control-allow-origin');
+            logEntry.corsOk = logEntry.acao === pageOrigin;
+            return forwarded;
+          }
+          return null;
+        }
+      : null
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+
+  const defaultProxyCalls = harness.fetchLog.filter((f) =>
+    f.url.startsWith('http://127.0.0.1:8787/v2/point/')
+  );
+  assert.equal(defaultProxyCalls.length, 1);
+  assert.equal(defaultProxyCalls[0].url, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/3');
+  assert.equal(defaultProxyCalls[0].corsOk, true);
+  assert.equal(harness.getElementById('view-active').hidden, false);
+  assert.equal(harness.getElementById('tel-flight').textContent, 'AUA451');
+});
+
+test('E2E: mid-flight 502 outage preserves #view-active with OFFLINE / RETRY status', async (t) => {
+  const mockAdsb = await startMockAdsbServer(() => (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(FLIGHT_POLL_1));
+  });
+  let mockAdsbClosed = false;
+  t.after(() => (mockAdsbClosed ? Promise.resolve() : closeServer(mockAdsb.server)));
+
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const workerSrv = await startWorkerServer({
+    upstreamOrigin: mockAdsb.url,
+    allowedOriginsProvider: pageOrigin
+  });
+  t.after(() => closeServer(workerSrv.server));
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=${encodeURIComponent(workerSrv.url)}`
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('view-active').hidden, false);
+  assert.equal(harness.getElementById('tel-flight').textContent, 'AUA451');
+
+  // Shut down mock api.adsb.lol so Worker returns real 502 Bad Gateway with CORS headers
+  await closeServer(mockAdsb.server);
+  mockAdsbClosed = true;
+
+  await harness.triggerInterval(12000);
+
+  const workerCalls = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
+  assert.equal(workerCalls.length, 2);
+  assert.equal(workerCalls[1].status, 502);
+  assert.equal(workerCalls[1].acao, pageOrigin);
+  assert.equal(workerCalls[1].corsOk, true);
+
+  assert.equal(harness.getElementById('view-active').hidden, false);
+  assert.equal(harness.getElementById('view-quiet').hidden, true);
+  assert.equal(harness.getElementById('radar-status-text').textContent, 'OFFLINE / RETRY');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: initial/empty-sky 502 and 403 outages render #view-quiet with #quiet-connection-note', async (t) => {
+  // Reserve an unreachable local upstream port by starting and immediately closing a server
+  const closedAdsb = await startMockAdsbServer(() => (_req, res) => {
+    res.writeHead(200);
+    res.end('{}');
+  });
+  await closeServer(closedAdsb.server);
+
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  let allowedOrigins = pageOrigin;
+  const workerSrv = await startWorkerServer({
+    upstreamOrigin: closedAdsb.url,
+    allowedOriginsProvider: () => allowedOrigins
+  });
+  t.after(() => closeServer(workerSrv.server));
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  // Case A: Initial 502 outage in fresh session
+  const harness502 = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=${encodeURIComponent(workerSrv.url)}`
+  });
+  t.after(() => harness502.destroy());
+
+  await harness502.flushAsync();
+
+  const calls502 = harness502.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
+  assert.equal(calls502.length, 1);
+  assert.equal(calls502[0].status, 502);
+  assert.equal(harness502.getElementById('view-quiet').hidden, false);
+  assert.equal(harness502.getElementById('view-active').hidden, true);
+  assert.equal(harness502.getElementById('quiet-connection-note').hidden, false);
+  assert.match(harness502.getElementById('quiet-connection-note').textContent, /12s/);
+  assert.equal(harness502.runtimeErrors.length, 0);
+
+  // Case B: Initial 403 rejection when Origin is not allowed by Worker
+  allowedOrigins = 'https://other.example';
+  const harness403 = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=${encodeURIComponent(workerSrv.url)}`
+  });
+  t.after(() => harness403.destroy());
+
+  await harness403.flushAsync();
+
+  const calls403 = harness403.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
+  assert.equal(calls403.length, 1);
+  assert.equal(calls403[0].status, 403);
+  assert.equal(calls403[0].corsOk, false);
+  assert.equal(harness403.getElementById('view-quiet').hidden, false);
+  assert.equal(harness403.getElementById('view-active').hidden, true);
+  assert.equal(harness403.getElementById('quiet-connection-note').hidden, false);
+  assert.ok(harness403.getElementById('quiet-connection-note').textContent.length > 0);
+  assert.equal(harness403.runtimeErrors.length, 0);
+});
+
+test('ServiceWorker sw.js bypasses /v2/point, /health, external APIs, and cross-origin Worker URLs while handling ./index.html', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const swCode = await fetch(`${pageOrigin}/sw.js`).then((r) => r.text());
+
+  const swFetchCalls = [];
+  const sw = createServiceWorkerHarness({
+    swCode,
+    origin: pageOrigin,
+    fetchImpl: async (req) => {
+      const url = typeof req === 'string' ? req : req.url;
+      swFetchCalls.push(url);
+      return fetch(url);
+    }
+  });
+
+  // 1. Local shell asset ./index.html IS handled network-first by SW
+  const shellRes = await sw.dispatchFetch(`${pageOrigin}/index.html`, 'GET');
+  assert.equal(shellRes.intercepted, true);
+  assert.equal(shellRes.response.status, 200);
+
+  // 2. Same-origin /v2/point/... and /health MUST bypass SW
+  const sameOriginV2 = await sw.dispatchFetch(`${pageOrigin}/v2/point/48.2082/16.3738/3`, 'GET');
+  assert.equal(sameOriginV2.intercepted, false);
+
+  const sameOriginHealth = await sw.dispatchFetch(`${pageOrigin}/health`, 'GET');
+  assert.equal(sameOriginHealth.intercepted, false);
+
+  // 3. Cross-origin local Worker URL MUST bypass SW
+  const crossOriginWorker = await sw.dispatchFetch('http://127.0.0.1:8787/v2/point/48.2082/16.3738/3', 'GET');
+  assert.equal(crossOriginWorker.intercepted, false);
+
+  // 4. External API hosts MUST bypass SW
+  const adsbdb = await sw.dispatchFetch('https://api.adsbdb.com/v0/aircraft/4408df', 'GET');
+  assert.equal(adsbdb.intercepted, false);
+
+  const planespotters = await sw.dispatchFetch('https://api.planespotters.net/pub/photos/hex/4408df', 'GET');
+  assert.equal(planespotters.intercepted, false);
+
+  assert.deepEqual(swFetchCalls, [`${pageOrigin}/index.html`]);
+});
+
+function isPortFree(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, host);
+  });
+}
+
+function sendRawHttpRequest({ host = '127.0.0.1', port, rawRequest }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port }, () => {
+      socket.write(rawRequest);
+    });
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('error', reject);
+    socket.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      const headerEnd = text.indexOf('\r\n\r\n');
+      const head = headerEnd === -1 ? text : text.slice(0, headerEnd);
+      const lines = head.split('\r\n');
+      const statusMatch = lines[0]?.match(/^HTTP\/\d\.\d\s+(\d{3})/);
+      const headers = {};
+      for (const line of lines.slice(1)) {
+        const idx = line.indexOf(':');
+        if (idx > 0) {
+          headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+        }
+      }
+      resolve({
+        status: statusMatch ? Number(statusMatch[1]) : 0,
+        headers,
+        body: headerEnd === -1 ? '' : text.slice(headerEnd + 4)
+      });
+    });
+  });
+}
+
+test('Regression: scripts/dev-local.mjs --mock-upstream hardens static routes and Worker HTTP adapter over real sockets', async (t) => {
+  let webPort = 8080;
+  if (!(await isPortFree(8080, '::')) || !(await isPortFree(8080, '127.0.0.1'))) {
+    webPort = (await isPortFree(4173, '::')) && (await isPortFree(4173, '127.0.0.1')) ? 4173 : 0;
+  }
+
+  const devScript = path.join(WORKSPACE_ROOT, 'scripts', 'dev-local.mjs');
+  const child = spawn(
+    process.execPath,
+    [devScript, '--mock-upstream', '--web-port', String(webPort), '--worker-port', '0'],
+    {
+      cwd: WORKSPACE_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe']
+    }
+  );
+
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill();
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+      }, 2000);
+      if (typeof timer.unref === 'function') timer.unref();
+      await exited;
+      clearTimeout(timer);
+    }
+  });
+
+  const { actualWebPort, actualWorkerPort } = await new Promise((resolve, reject) => {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let foundWebPort = null;
+    let foundWorkerPort = null;
+
+    const timeout = setTimeout(() => {
+      reject(new Error(`Timed out waiting for dev-local.mjs startup.\nstdout:\n${stdoutBuf}\nstderr:\n${stderrBuf}`));
+    }, 8000);
+    if (typeof timeout.unref === 'function') timeout.unref();
+
+    const checkReady = () => {
+      const webMatch = stdoutBuf.match(/\[web\] Static server listening at http:\/\/localhost:(\d+)/);
+      const workerMatch = stdoutBuf.match(/\[worker\] Local Worker proxy listening at http:\/\/127\.0\.0\.1:(\d+)/);
+      if (webMatch) foundWebPort = Number(webMatch[1]);
+      if (workerMatch) foundWorkerPort = Number(workerMatch[1]);
+      if (foundWebPort !== null && foundWorkerPort !== null) {
+        clearTimeout(timeout);
+        resolve({ actualWebPort: foundWebPort, actualWorkerPort: foundWorkerPort });
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      checkReady();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`dev-local.mjs exited early with code ${code}.\nstdout:\n${stdoutBuf}\nstderr:\n${stderrBuf}`));
+    });
+  });
+
+  // 1. Static server blocks internal files/directories with 404 and serves /index.html with 200
+  const blockedPaths = [
+    '/worker/src/index.ts',
+    '/worker/wrangler.jsonc',
+    '/scripts/dev-local.mjs',
+    '/tests/worker.test.mjs',
+    '/package.json',
+    '/.gitignore'
+  ];
+  for (const p of blockedPaths) {
+    const res = await fetch(`http://localhost:${actualWebPort}${p}`);
+    assert.equal(res.status, 404, `static server must block ${p} with 404`);
+  }
+
+  const indexRes = await fetch(`http://localhost:${actualWebPort}/index.html`);
+  assert.equal(indexRes.status, 200);
+  const indexHtml = await indexRes.text();
+  assert.match(indexHtml, /Luftraum/);
+
+  // 2. Worker Node HTTP adapter hardens TRACE, absolute-form request-target, and malformed Host
+  const traceRes = await sendRawHttpRequest({
+    port: actualWorkerPort,
+    rawRequest: `TRACE /health HTTP/1.1\r\nHost: 127.0.0.1:${actualWorkerPort}\r\nConnection: close\r\n\r\n`
+  });
+  assert.equal(traceRes.status, 405);
+  assert.equal(traceRes.headers.allow, 'GET, OPTIONS');
+
+  const absFormRes = await sendRawHttpRequest({
+    port: actualWorkerPort,
+    rawRequest: 'GET http://evil.com/health HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n'
+  });
+  assert.equal(absFormRes.status, 400);
+
+  const badHostRes = await sendRawHttpRequest({
+    port: actualWorkerPort,
+    rawRequest: 'GET /health HTTP/1.1\r\nHost: bad host\r\nConnection: close\r\n\r\n'
+  });
+  assert.equal(badHostRes.status, 400);
+
+  // 3. Valid /v2/point request with allowed Origin succeeds via --mock-upstream
+  const allowedOrigin = `http://localhost:${actualWebPort}`;
+  const validRes = await fetch(`http://127.0.0.1:${actualWorkerPort}/v2/point/48.2082/16.3738/5`, {
+    method: 'GET',
+    headers: { Origin: allowedOrigin }
+  });
+  assert.equal(validRes.status, 200);
+  assert.equal(validRes.headers.get('access-control-allow-origin'), allowedOrigin);
+  const data = await validRes.json();
+  assert.ok(Array.isArray(data.ac) && data.ac.length > 0);
+});
+
+test('E2E: fullscreen PWA manifest, Quiet Sky wake badge, standby soft-off/wake-lock release, and 5-tap / icon wakeup', async (t) => {
+  const manifestRaw = await fs.readFile(path.join(WORKSPACE_ROOT, 'manifest.webmanifest'), 'utf8');
+  const manifest = JSON.parse(manifestRaw);
+  assert.equal(manifest.display, 'fullscreen');
+  assert.equal(manifest.orientation, 'landscape');
+
+  const mockAdsb = await startMockAdsbServer(() => (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ac: [], msg: 'No error', now: Date.now() }));
+  });
+  t.after(() => closeServer(mockAdsb.server));
+
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const workerSrv = await startWorkerServer({
+    upstreamOrigin: mockAdsb.url,
+    allowedOriginsProvider: pageOrigin
+  });
+  t.after(() => closeServer(workerSrv.server));
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let wakeRequestCount = 0;
+  let wakeReleaseCount = 0;
+  let currentSentinel = null;
+
+  const wakeLockMock = {
+    async request(type) {
+      assert.equal(type, 'screen');
+      wakeRequestCount += 1;
+      const listeners = new Set();
+      const sentinel = {
+        released: false,
+        addEventListener(evt, fn) {
+          if (evt === 'release') listeners.add(fn);
+        },
+        async release() {
+          if (sentinel.released) return;
+          sentinel.released = true;
+          wakeReleaseCount += 1;
+          for (const fn of listeners) fn();
+        }
+      };
+      currentSentinel = sentinel;
+      return sentinel;
+    }
+  };
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=${encodeURIComponent(workerSrv.url)}`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    navigatorOverrides: {
+      wakeLock: wakeLockMock
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+
+  // Quiet Sky active: text badge stays hidden in Quiet Sky when wake lock is healthy, visible in active footer
+  assert.equal(harness.getElementById('view-quiet').hidden, false);
+  assert.equal(wakeRequestCount, 1);
+  assert.equal(harness.getElementById('wake-badge').textContent, 'DISPLAY WACH');
+  assert.equal(harness.getElementById('wake-badge-quiet').textContent, 'DISPLAY WACH');
+  assert.equal(harness.getElementById('wake-badge-quiet').dataset.active, 'true');
+  assert.equal(harness.getElementById('wake-badge-quiet').hidden, true);
+
+  const initialWorkerCalls = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url)).length;
+  assert.equal(initialWorkerCalls, 1);
+
+  // 1. Tap top-right power button -> opens confirmation modal
+  const powerBtn = harness.getElementById('power-trigger-btn');
+  const powerDialog = harness.getElementById('power-dialog');
+  powerBtn.dispatchEvent({ type: 'click' });
+  assert.equal(powerDialog.open, true);
+
+  // Confirm standby
+  powerDialog.close('standby');
+  await harness.flushAsync();
+
+  assert.equal(harness.getElementById('standby-overlay').hidden, false);
+  assert.equal(harness.getElementById('app-stage').hidden, true);
+  assert.equal(harness.getElementById('corner-controls').hidden, true);
+  assert.equal(harness.getElementById('secret-tap-zone').hidden, true);
+  assert.equal(harness.document.documentElement.dataset.standby, 'true');
+  assert.equal(harness.document.querySelector('meta[name="theme-color"]').content, '#000000');
+  assert.equal(wakeReleaseCount, 1);
+  assert.equal(currentSentinel.released, true);
+  assert.equal(harness.getElementById('wake-badge-quiet').textContent, 'WAKE STANDBY');
+  assert.equal(harness.getElementById('wake-badge-quiet').hidden, false);
+
+  // All active timers paused & pointerdown must NOT re-acquire wake lock during standby
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0);
+  harness.document.dispatchEvent({ type: 'pointerdown' });
+  await harness.flushAsync();
+  assert.equal(wakeRequestCount, 1);
+
+  // 2. 4 taps reveal subtle daylight cue (.is-tapping) with countdown; 5th tap wakes
+  const standbyOverlay = harness.getElementById('standby-overlay');
+  const statusLabel = harness.getElementById('standby-status-label');
+  for (let i = 1; i <= 4; i += 1) {
+    standbyOverlay.dispatchEvent({ type: 'click' });
+    assert.equal(standbyOverlay.hidden, false);
+    assert.equal(standbyOverlay.classList.contains('is-tapping'), true);
+    assert.equal(statusLabel.textContent, `STANDBY · NOCH ${5 - i}×`);
+  }
+
+  standbyOverlay.dispatchEvent({ type: 'click' });
+  await harness.flushAsync();
+
+  assert.equal(standbyOverlay.hidden, true);
+  assert.equal(standbyOverlay.classList.contains('is-tapping'), false);
+  assert.equal(harness.getElementById('app-stage').hidden, false);
+  assert.equal(harness.getElementById('corner-controls').hidden, false);
+  assert.equal(harness.document.documentElement.dataset.standby, undefined);
+  assert.equal(harness.document.querySelector('meta[name="theme-color"]').content, '#F4F2EE');
+  assert.equal(wakeRequestCount, 2);
+  assert.equal(harness.getElementById('wake-badge-quiet').textContent, 'DISPLAY WACH');
+  assert.equal(harness.getElementById('wake-badge-quiet').hidden, true);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url)).length, 2);
+
+  // 3a. Finger move > 15px during hold cancels long-press cleanly
+  powerBtn.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', button: 0, clientX: 100, clientY: 20 });
+  assert.equal(powerBtn.classList.contains('is-holding'), true);
+  powerBtn.dispatchEvent({ type: 'pointermove', pointerType: 'touch', clientX: 125, clientY: 20 });
+  assert.equal(powerBtn.classList.contains('is-holding'), false);
+  await new Promise((resolve) => setTimeout(resolve, 1180));
+  await harness.flushAsync();
+  assert.equal(standbyOverlay.hidden, true);
+
+  // 3b. Clean long-press (1.1s) enters standby directly without modal, and wake icon exits on 1 tap
+  powerBtn.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', button: 0, clientX: 100, clientY: 20 });
+  await new Promise((resolve) => setTimeout(resolve, 1180));
+  await harness.flushAsync();
+
+  assert.equal(powerDialog.open, false);
+  assert.equal(standbyOverlay.hidden, false);
+  powerBtn.dispatchEvent({ type: 'pointerup' });
+  powerBtn.dispatchEvent({ type: 'click' });
+  assert.equal(powerDialog.open, false);
+
+  harness.getElementById('standby-wake-btn').dispatchEvent({ type: 'click' });
+  await harness.flushAsync();
+
+  assert.equal(standbyOverlay.hidden, true);
+  assert.equal(harness.getElementById('app-stage').hidden, false);
+  assert.equal(wakeRequestCount, 3);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: enterStandby aborts in-flight radar fetch and prevents late callback from reviving UI or timers', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let resolveFirstFetch = null;
+  let capturedSignal = null;
+  let fetchCount = 0;
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    interceptFetch: async (reqUrl, init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        capturedSignal = init.signal;
+        return new Promise((resolve, reject) => {
+          resolveFirstFetch = () => resolve(new Response(JSON.stringify(FLIGHT_POLL_1), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+          }));
+          if (init.signal?.aborted) {
+            reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          init.signal?.addEventListener('abort', () => {
+            reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify(FLIGHT_POLL_1), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  // First poll is still pending in-flight
+  assert.equal(fetchCount, 1);
+  assert.ok(capturedSignal, 'fetch should receive combined AbortSignal');
+  assert.equal(capturedSignal.aborted, false);
+
+  // Enter standby via confirmation modal while first fetch is still pending
+  const powerBtn = harness.getElementById('power-trigger-btn');
+  const powerDialog = harness.getElementById('power-dialog');
+  powerBtn.dispatchEvent({ type: 'click' });
+  powerDialog.close('standby');
+  await harness.flushAsync();
+
+  assert.equal(capturedSignal.aborted, true, 'enterStandby must abort in-flight fetch signal');
+  assert.equal(harness.getElementById('standby-overlay').hidden, false);
+  assert.equal(harness.getElementById('app-stage').hidden, true);
+  assert.equal(harness.getElementById('view-active').hidden, true);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+
+  // Even if an un-aborted late payload resolved, state stays cleanly in standby
+  resolveFirstFetch?.();
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('standby-overlay').hidden, false);
+  assert.equal(harness.getElementById('app-stage').hidden, true);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: Service Worker update check triggers on exitStandby and controllerchange reloads once', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let updateCalls = 0;
+  let reloadCalls = 0;
+  const swListeners = new Map();
+
+  const swMock = {
+    controller: { scriptURL: `${pageOrigin}/sw.js` },
+    addEventListener(type, fn) {
+      if (!swListeners.has(type)) swListeners.set(type, new Set());
+      swListeners.get(type).add(fn);
+    },
+    async register(url) {
+      assert.equal(url, './sw.js');
+      return {
+        async update() {
+          updateCalls += 1;
+        }
+      };
+    }
+  };
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ demoMode: true, demoView: 'quiet', nightMode: 'day' })
+    },
+    navigatorOverrides: {
+      serviceWorker: swMock
+    }
+  });
+  t.after(() => harness.destroy());
+
+  harness.window.location.reload = () => {
+    reloadCalls += 1;
+  };
+  harness.window.dispatchEvent({ type: 'load' });
+  await harness.flushAsync();
+
+  // Enter standby then wake up -> must trigger registration.update()
+  harness.getElementById('power-trigger-btn').dispatchEvent({ type: 'click' });
+  harness.getElementById('power-dialog').close('standby');
+  await harness.flushAsync();
+  assert.equal(updateCalls, 0);
+
+  harness.getElementById('standby-wake-btn').dispatchEvent({ type: 'click' });
+  await harness.flushAsync();
+  assert.equal(updateCalls, 1);
+
+  // controllerchange reloads page once when active
+  for (const fn of swListeners.get('controllerchange') || []) fn();
+  for (const fn of swListeners.get('controllerchange') || []) fn();
+  assert.equal(reloadCalls, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});

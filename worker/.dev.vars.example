@@ -1,0 +1,4 @@
+# Copy to worker/.dev.vars for local Wrangler / dev-local overrides (never commit .dev.vars).
+# Loopback port wildcards (http://localhost:* and http://127.0.0.1:*) are supported only when explicitly listed here.
+ALLOWED_ORIGINS="http://localhost:8080,http://127.0.0.1:8080,http://localhost:*,http://127.0.0.1:*"
+UPSTREAM_TIMEOUT_MS="8000"
