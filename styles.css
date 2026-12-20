@@ -420,7 +420,6 @@ input {
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-inline-end: calc(max(36px, var(--target-size)) * 2 + 28px); /* Clears subtle top-right corner icons */
 }
 
 /* Route Hero + Minimalist Flight Path Graphic */
@@ -1045,6 +1044,10 @@ input {
   min-inline-size: 0;
 }
 
+.quiet-header-left {
+  flex-shrink: 0;
+}
+
 .quiet-header-right {
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -1081,6 +1084,12 @@ input {
   letter-spacing: 0.06em;
   color: var(--text-faint);
   white-space: nowrap;
+}
+
+.quiet-connection-note {
+  color: var(--accent-text);
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 8px;
 }
 
 .quiet-center {

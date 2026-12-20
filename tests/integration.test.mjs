@@ -1525,3 +1525,87 @@ test('E2E: scheduled auto-standby activates inside window and manual wake suppre
   assert.equal(harness.getElementById('standby-overlay').hidden, true);
   assert.equal(harness.runtimeErrors.length, 0);
 });
+
+test('E2E: disabling demo mode clears demo flights immediately and ignores stale demo lastFlight', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  // 1. Disabling demo mode while live API fails with 429 must NOT keep demo flights or re-save demo lastFlight
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({
+        demoMode: true,
+        demoView: 'active',
+        nightMode: 'day'
+      })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response('', {
+        status: 429,
+        headers: { 'Access-Control-Allow-Origin': pageOrigin, 'Retry-After': '15' }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('view-active').hidden, false);
+  assert.equal(harness.getElementById('live-source-tag').textContent, 'DEMO');
+
+  // Open setup, uncheck demo mode, submit
+  harness.getElementById('setup-trigger-btn').dispatchEvent({ type: 'click' });
+  harness.getElementById('opt-demo-mode').checked = false;
+  harness.getElementById('setup-form').dispatchEvent({ type: 'submit' });
+  await harness.flushAsync();
+
+  assert.equal(harness.getElementById('view-active').hidden, true);
+  assert.equal(harness.getElementById('view-quiet').hidden, false);
+  assert.equal(harness.getElementById('last-flight-content').hidden, true);
+  assert.equal(harness.getElementById('last-flight-empty').hidden, false);
+  assert.equal(harness.localStorage.getItem('luftraum_last_flight_v1'), null);
+  assert.equal(harness.runtimeErrors.length, 0);
+
+  // 2. On boot in live mode, a stale persisted isDemo lastFlight entry is ignored
+  const staleHarness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ demoMode: false, nightMode: 'day' }),
+      luftraum_last_flight_v1: JSON.stringify({
+        hex: '4408df',
+        flightNum: 'OS 451',
+        typeText: 'A320 · OE-LBZ',
+        routeText: 'VIE → LHR',
+        thumbSrc: null,
+        silhouetteKind: 'jet',
+        timestamp: Date.now(),
+        isDemo: true
+      })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({ ac: [], msg: 'ok', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => staleHarness.destroy());
+
+  await staleHarness.flushAsync();
+  assert.equal(staleHarness.getElementById('last-flight-content').hidden, true);
+  assert.equal(staleHarness.getElementById('last-flight-empty').hidden, false);
+  assert.equal(staleHarness.runtimeErrors.length, 0);
+});

@@ -70,7 +70,7 @@ test('OPTIONS preflight allows configured exact origins and loopback port wildca
   }
 });
 
-test('GET /v2/point forwards api.adsb.lol payload, enforces CORS, and strips upstream ACAO/cookies', async () => {
+test('GET /v2/point uses FlyItalyADSB when FLYITALYADSB_API_KEY is configured, enforces CORS, and strips upstream ACAO/cookies', async () => {
   const samplePayload = {
     ac: [{ hex: '4408df', flight: 'AUA451  ', r: 'OE-LBZ', t: 'A320', alt_baro: 6040 }],
     msg: 'No error',
@@ -79,9 +79,11 @@ test('GET /v2/point forwards api.adsb.lol payload, enforces CORS, and strips ups
   const captured = [];
 
   const handler = createProxyHandler({
+    cache: null,
     fetcher: async (input, init) => {
       const url = typeof input === 'string' ? input : input.url;
-      captured.push({ url, init });
+      const headers = new Headers(init?.headers);
+      captured.push({ url, init, headers });
       return new Response(JSON.stringify(samplePayload), {
         status: 200,
         headers: {
@@ -99,15 +101,18 @@ test('GET /v2/point forwards api.adsb.lol payload, enforces CORS, and strips ups
       method: 'GET',
       headers: { Origin: origin }
     }),
-    makeEnv()
+    makeEnv({ FLYITALYADSB_API_KEY: 'test-flyitaly-key' })
   );
 
   assert.equal(captured.length, 1);
-  assert.equal(captured[0].url, 'https://api.adsb.lol/v2/point/48.2082/16.3738/5');
+  assert.equal(captured[0].url, 'https://api.flyitalyadsb.com/v2/point/48.2082/16.3738/5');
+  assert.equal(captured[0].headers.get('x-api-key'), 'test-flyitaly-key');
   assert.equal(captured[0].init?.method, 'GET');
 
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('access-control-allow-origin'), origin);
+  assert.match(res.headers.get('access-control-expose-headers') || '', /Retry-After/i);
+  assert.equal(res.headers.get('x-luftraum-upstream'), 'flyitalyadsb');
   assert.equal(res.headers.get('vary'), 'Origin');
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(res.headers.get('set-cookie'), null);
@@ -131,6 +136,16 @@ test('GET /health returns proxy status with and without Origin', async () => {
   const body1 = await withOrigin.json();
   assert.equal(body1.ok, true);
   assert.equal(body1.upstream, 'https://api.adsb.lol');
+  assert.equal(body1.fallback, null);
+
+  const withFlyKey = await handler(
+    new Request('https://proxy.example/health', { method: 'GET' }),
+    makeEnv({ FLYITALYADSB_API_KEY: 'super-secret' })
+  );
+  const bodyKey = await withFlyKey.json();
+  assert.equal(bodyKey.upstream, 'https://api.flyitalyadsb.com');
+  assert.equal(bodyKey.fallback, 'https://api.adsb.lol');
+  assert.equal(JSON.stringify(bodyKey).includes('super-secret'), false);
 
   const withoutOrigin = await handler(
     new Request('https://proxy.example/health', { method: 'GET' }),
@@ -297,7 +312,7 @@ test('open-proxy and SSRF protections block overrides, traversal, non-/v2 paths,
   assert.equal(upstreamCalls.length, 0);
 });
 
-test('default worker.fetch locks upstream to https://api.adsb.lol and ignores forwarding/sensitive headers', async () => {
+test('default worker.fetch locks upstream to api.adsb.lol without key (or FlyItalyADSB with key) and ignores forwarding/sensitive headers', async () => {
   const origin = 'http://localhost:8080';
   const originalFetch = globalThis.fetch;
   const captured = [];
@@ -340,6 +355,18 @@ test('default worker.fetch locks upstream to https://api.adsb.lol and ignores fo
     globalThis.fetch = originalFetch;
   }
 
+  // Invalid coordinates / radius rejected with 400 before upstream call
+  for (const badPoint of ['/v2/point/95/16.3/5', '/v2/point/48.2/200/5', '/v2/point/48.2/16.3/0', '/v2/point/48.2/16.3/300']) {
+    const badRes = await worker.fetch(
+      new Request(`https://proxy.example${badPoint}`, {
+        method: 'GET',
+        headers: { Origin: origin }
+      }),
+      makeEnv()
+    );
+    assert.equal(badRes.status, 400, `${badPoint}: expected 400`);
+  }
+
   // Also ensure ?url= on default worker.fetch is blocked
   const blocked = await worker.fetch(
     new Request('https://proxy.example/?url=https://evil.com', {
@@ -352,12 +379,128 @@ test('default worker.fetch locks upstream to https://api.adsb.lol and ignores fo
   assert.equal(blocked.headers.get('access-control-allow-origin'), origin);
 });
 
+test('upstream fallback from FlyItalyADSB to api.adsb.lol, Retry-After forwarding, and CORS-safe edge cache', async () => {
+  const origin = 'http://localhost:8080';
+  const calls = [];
+
+  // 1. Primary 429 falls back to api.adsb.lol and succeeds
+  const fallbackHandler = createProxyHandler({
+    cache: null,
+    fetcher: async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      calls.push(url);
+      if (url.startsWith('https://api.flyitalyadsb.com/')) {
+        return new Response('', { status: 429, headers: { 'Retry-After': '10' } });
+      }
+      return new Response(JSON.stringify({ ac: [{ hex: 'abc123' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  });
+  const fbRes = await fallbackHandler(
+    new Request('https://proxy.example/v2/point/48.2077/16.3937/6', {
+      method: 'GET',
+      headers: { Origin: origin }
+    }),
+    makeEnv({ FLYITALYADSB_API_KEY: 'test-key' })
+  );
+  assert.equal(fbRes.status, 200);
+  assert.equal(fbRes.headers.get('x-luftraum-upstream'), 'adsb.lol');
+  assert.deepEqual(calls, [
+    'https://api.flyitalyadsb.com/v2/point/48.2077/16.3937/6',
+    'https://api.adsb.lol/v2/point/48.2077/16.3937/6'
+  ]);
+  assert.deepEqual(await fbRes.json(), { ac: [{ hex: 'abc123' }] });
+
+  // 2. Both fail with 429 -> forwards Retry-After (including X-Rate-Limit-Retry-After-Seconds)
+  const both429Handler = createProxyHandler({
+    cache: null,
+    fetcher: async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.startsWith('https://api.flyitalyadsb.com/')) {
+        return new Response('', { status: 429 });
+      }
+      return new Response('', { status: 429, headers: { 'X-Rate-Limit-Retry-After-Seconds': '42' } });
+    }
+  });
+  const res429 = await both429Handler(
+    new Request('https://proxy.example/v2/point/48.2077/16.3937/6', {
+      method: 'GET',
+      headers: { Origin: origin }
+    }),
+    makeEnv({ FLYITALYADSB_API_KEY: 'test-key' })
+  );
+  assert.equal(res429.status, 429);
+  assert.equal(res429.headers.get('retry-after'), '42');
+  assert.match(res429.headers.get('access-control-expose-headers') || '', /Retry-After/i);
+
+  // 3. Edge cache caches upstream body without CORS headers and serves HIT to another allowed origin
+  const store = new Map();
+  let fetchCount = 0;
+  const mockCache = {
+    async match(key) {
+      const k = typeof key === 'string' ? key : key.url;
+      const entry = store.get(k);
+      return entry ? entry.clone() : undefined;
+    },
+    async put(key, response) {
+      const k = typeof key === 'string' ? key : key.url;
+      const body = await response.text();
+      assert.equal(response.headers.get('access-control-allow-origin'), null);
+      store.set(k, new Response(body, { status: response.status, headers: response.headers }));
+    }
+  };
+  const cachedHandler = createProxyHandler({
+    cache: mockCache,
+    fetcher: async () => {
+      fetchCount += 1;
+      return new Response(JSON.stringify({ ac: [{ hex: 'c0ffee' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  });
+  const pending = [];
+  const ctx = { waitUntil: (p) => pending.push(p) };
+
+  const missRes = await cachedHandler(
+    new Request('https://proxy.example/v2/point/48.2077/16.3937/6', {
+      method: 'GET',
+      headers: { Origin: 'http://localhost:8080' }
+    }),
+    makeEnv(),
+    ctx
+  );
+  assert.equal(missRes.status, 200);
+  assert.equal(missRes.headers.get('x-luftraum-cache'), 'MISS');
+  assert.equal(missRes.headers.get('access-control-allow-origin'), 'http://localhost:8080');
+  await missRes.json();
+  await Promise.all(pending);
+
+  const hitRes = await cachedHandler(
+    new Request('https://proxy.example/v2/point/48.2077/16.3937/6', {
+      method: 'GET',
+      headers: { Origin: 'http://127.0.0.1:8080' }
+    }),
+    makeEnv(),
+    ctx
+  );
+  assert.equal(hitRes.status, 200);
+  assert.equal(hitRes.headers.get('x-luftraum-cache'), 'HIT');
+  assert.equal(hitRes.headers.get('access-control-allow-origin'), 'http://127.0.0.1:8080');
+  assert.equal(fetchCount, 1);
+  assert.deepEqual(await hitRes.json(), { ac: [{ hex: 'c0ffee' }] });
+});
+
 test('upstream error statuses, null-body statuses, network failures (502), and timeouts (504)', async () => {
   const origin = 'http://localhost:8080';
 
-  // 1. Upstream 503 and 404 forwarded with CORS headers
+  // 1. Upstream 503 and 404 forwarded with CORS headers (single custom origin avoids fallback)
   for (const upstreamStatus of [404, 503]) {
     const handler = createProxyHandler({
+      upstreamOrigin: 'https://api.adsb.lol',
+      cache: null,
       fetcher: async () => new Response(JSON.stringify({ message: 'upstream err' }), {
         status: upstreamStatus,
         headers: { 'Content-Type': 'application/json' }
@@ -378,6 +521,8 @@ test('upstream error statuses, null-body statuses, network failures (502), and t
   // 2. Upstream null-body status (204 / 304) handled cleanly
   for (const nullStatus of [204, 304]) {
     const handler = createProxyHandler({
+      upstreamOrigin: 'https://api.adsb.lol',
+      cache: null,
       fetcher: async () => new Response(null, { status: nullStatus })
     });
     const res = await handler(
@@ -393,6 +538,7 @@ test('upstream error statuses, null-body statuses, network failures (502), and t
 
   // 3. Upstream network rejection -> 502
   const networkFailHandler = createProxyHandler({
+    cache: null,
     fetcher: async () => {
       throw new TypeError('fetch failed');
     }
@@ -409,6 +555,8 @@ test('upstream error statuses, null-body statuses, network failures (502), and t
 
   // 4. Upstream timeout via AbortSignal -> 504
   const slowHandler = createProxyHandler({
+    upstreamOrigin: 'https://api.adsb.lol',
+    cache: null,
     fetcher: (_input, init) => new Promise((_resolve, reject) => {
       const sig = init?.signal;
       if (sig?.aborted) {

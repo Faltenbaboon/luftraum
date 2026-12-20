@@ -412,6 +412,9 @@
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.hex !== 'string') {
         return null;
       }
+      if (parsed.isDemo && !settings.demoMode) {
+        return null;
+      }
       return {
         ...parsed,
         thumbSrc: sanitizeHttpsUrl(parsed.thumbSrc) || null
@@ -1343,6 +1346,10 @@
 
   function recordLastFlight(flight) {
     if (!flight) return;
+    const isDemo = Boolean(flight.isDemo);
+    if (isDemo && lastFlight && !lastFlight.isDemo) {
+      return;
+    }
     const flightNum =
       formatFlightCode(flight.meta?.callsignIata) ||
       flight.callsign ||
@@ -1357,7 +1364,6 @@
         : 'Lokaler Überflug';
     const thumbSrc = sanitizeHttpsUrl(flight.photo?.src) || null;
     const silhouetteKind = silhouetteKindForType(flight.icaoType, flight.category);
-    const isDemo = Boolean(flight.isDemo);
     const now = Date.now();
 
     const isSame =
@@ -2461,14 +2467,21 @@
       demoCycleStep = 0;
       syncDemoCycleTimer();
 
-      if (prevDemo && !nextSettings.demoMode && lastFlight?.isDemo) {
-        // Clear simulated demo entry if no real flight had been logged
-        lastFlight = null;
-        try {
-          localStorage.removeItem(LAST_FLIGHT_KEY);
-        } catch (_err) {
-          // Ignore
+      if (prevDemo && !nextSettings.demoMode) {
+        activeFlights = [];
+        selectedHex = null;
+        lastRenderedHex = null;
+        stopRotationTimer();
+        if (lastFlight?.isDemo) {
+          // Clear simulated demo entry if no real flight had been logged
+          lastFlight = null;
+          try {
+            localStorage.removeItem(LAST_FLIGHT_KEY);
+          } catch (_err) {
+            // Ignore
+          }
         }
+        renderCurrentState();
       }
 
       if (!checkAutoStandby(new Date(), true)) {
