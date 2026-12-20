@@ -105,7 +105,7 @@ test('GET /v2/point uses FlyItalyADSB when FLYITALYADSB_API_KEY is configured, e
   );
 
   assert.equal(captured.length, 1);
-  assert.equal(captured[0].url, 'https://api.flyitalyadsb.com/v2/point/48.2082/16.3738/5');
+  assert.equal(captured[0].url, 'https://api.flyitalyadsb.com/api/aircraft/v2/lat/48.2082/lon/16.3738/dist/5');
   assert.equal(captured[0].headers.get('x-api-key'), 'test-flyitaly-key');
   assert.equal(captured[0].init?.method, 'GET');
 
@@ -408,7 +408,7 @@ test('upstream fallback from FlyItalyADSB to api.adsb.lol, Retry-After forwardin
   assert.equal(fbRes.status, 200);
   assert.equal(fbRes.headers.get('x-luftraum-upstream'), 'adsb.lol');
   assert.deepEqual(calls, [
-    'https://api.flyitalyadsb.com/v2/point/48.2077/16.3937/6',
+    'https://api.flyitalyadsb.com/api/aircraft/v2/lat/48.2077/lon/16.3937/dist/6',
     'https://api.adsb.lol/v2/point/48.2077/16.3937/6'
   ]);
   assert.deepEqual(await fbRes.json(), { ac: [{ hex: 'abc123' }] });

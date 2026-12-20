@@ -304,7 +304,8 @@ function buildUpstreamCandidates(
 
     const candidates: UpstreamCandidate[] = [];
     if (flyItalyApiKey) {
-      const flyUrl = new URL(reqUrl.pathname, DEFAULT_FLYITALY_UPSTREAM_ORIGIN);
+      const flyPath = `/api/aircraft/v2/lat/${coords.lat}/lon/${coords.lon}/dist/${coords.dist}`;
+      const flyUrl = new URL(flyPath, DEFAULT_FLYITALY_UPSTREAM_ORIGIN);
       if (flyUrl.origin === DEFAULT_FLYITALY_UPSTREAM_ORIGIN) {
         candidates.push({
           name: 'flyitalyadsb',
