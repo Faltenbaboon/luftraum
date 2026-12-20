@@ -210,9 +210,10 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
 
   await harness.flushAsync();
 
-  // Verify 12s radar polling interval is registered
-  const pollIntervals = harness.intervals.filter((i) => !i.cleared && i.delay === 12000);
-  assert.equal(pollIntervals.length, 1, 'should register 12000ms radar polling interval');
+  // Verify 12s radar polling timeout is registered (chained setTimeout) and no 1s clock interval runs while active
+  const pollTimeouts = harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 12000);
+  assert.equal(pollTimeouts.length, 1, 'should register 12000ms radar polling timeout');
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0, 'should pause 1s clock interval in active view');
 
   // Verify initial poll hit Worker proxy with Origin and passed CORS
   const workerFetches1 = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
@@ -236,9 +237,9 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
   assert.equal(harness.getElementById('tel-reg').textContent, 'OE-LBZ');
   assert.equal(harness.getElementById('tel-hex').textContent, 'HEX 4408DF');
 
-  // Switch mock upstream payload for Poll #2 and trigger 12s interval tick
+  // Switch mock upstream payload for Poll #2 and trigger 12s timeout tick
   pollResponse = FLIGHT_POLL_2;
-  await harness.triggerInterval(12000);
+  await harness.triggerTimeout(12000);
 
   const workerFetches2 = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
   assert.equal(workerFetches2.length, 2);
@@ -364,7 +365,7 @@ test('E2E: mid-flight 502 outage preserves #view-active with OFFLINE / RETRY sta
   await closeServer(mockAdsb.server);
   mockAdsbClosed = true;
 
-  await harness.triggerInterval(12000);
+  await harness.triggerTimeout(12000);
 
   const workerCalls = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
   assert.equal(workerCalls.length, 2);
@@ -744,7 +745,7 @@ test('E2E: fullscreen PWA manifest, Quiet Sky wake badge, standby soft-off/wake-
   assert.equal(harness.getElementById('wake-badge-quiet').hidden, false);
 
   // All active timers paused & pointerdown must NOT re-acquire wake lock during standby
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && (t.delay === 12000 || t.delay === 25000 || t.delay === 45000)).length, 0);
   assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0);
   harness.document.dispatchEvent({ type: 'pointerdown' });
   await harness.flushAsync();
@@ -772,7 +773,7 @@ test('E2E: fullscreen PWA manifest, Quiet Sky wake badge, standby soft-off/wake-
   assert.equal(wakeRequestCount, 2);
   assert.equal(harness.getElementById('wake-badge-quiet').textContent, 'DISPLAY WACH');
   assert.equal(harness.getElementById('wake-badge-quiet').hidden, true);
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 1);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1, 'Quiet Sky daytime should poll every 25s');
   assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
   assert.equal(harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url)).length, 2);
 
@@ -870,14 +871,14 @@ test('E2E: enterStandby aborts in-flight radar fetch and prevents late callback 
   assert.equal(harness.getElementById('standby-overlay').hidden, false);
   assert.equal(harness.getElementById('app-stage').hidden, true);
   assert.equal(harness.getElementById('view-active').hidden, true);
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 12000).length, 0);
 
   // Even if an un-aborted late payload resolved, state stays cleanly in standby
   resolveFirstFetch?.();
   await harness.flushAsync();
   assert.equal(harness.getElementById('standby-overlay').hidden, false);
   assert.equal(harness.getElementById('app-stage').hidden, true);
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 12000).length, 0);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 12000).length, 0);
   assert.equal(harness.runtimeErrors.length, 0);
 });
 
@@ -944,5 +945,408 @@ test('E2E: Service Worker update check triggers on exitStandby and controllercha
   for (const fn of swListeners.get('controllerchange') || []) fn();
   for (const fn of swListeners.get('controllerchange') || []) fn();
   assert.equal(reloadCalls, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: visibilitychange hidden pauses timers/aborts fetches; visible resumes cleanly', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let pollCount = 0;
+  let capturedSignal = null;
+  let blockPoll = false;
+  let resolveBlockedPoll = null;
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    interceptFetch: async (reqUrl, init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      pollCount += 1;
+      capturedSignal = init.signal;
+      logEntry.corsOk = true;
+      if (blockPoll) {
+        return new Promise((resolve, reject) => {
+          resolveBlockedPoll = () => resolve(new Response(JSON.stringify({ ac: [], msg: 'No error', now: Date.now() }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+          }));
+          init.signal?.addEventListener('abort', () => {
+            reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }
+      return new Response(JSON.stringify({ ac: [], msg: 'No error', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  assert.equal(pollCount, 1);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+
+  // Start an in-flight radar poll, then hide document: timers cleared & in-flight fetch aborted
+  blockPoll = true;
+  const pendingQuiet = harness.timeouts.find((t) => !t.cleared && !t.fired && t.delay === 25000);
+  assert.ok(pendingQuiet);
+  pendingQuiet.fired = true;
+  pendingQuiet.cleared = true;
+  pendingQuiet.fn();
+  assert.equal(pollCount, 2);
+  assert.equal(capturedSignal.aborted, false);
+
+  harness.document.visibilityState = 'hidden';
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && (t.delay === 12000 || t.delay === 25000 || t.delay === 45000)).length, 0);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0);
+  resolveBlockedPoll?.();
+  await harness.flushAsync();
+
+  // Show document again: restarts clock & refreshes empty radar immediately
+  blockPoll = false;
+  harness.document.visibilityState = 'visible';
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+  await harness.flushAsync();
+  assert.equal(pollCount, 3);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: exponential backoff on 502, Retry-After on 429, and offline/online pause-resume', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let mode = '502';
+  let pollCount = 0;
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      pollCount += 1;
+      logEntry.corsOk = true;
+      if (mode === '502') {
+        return new Response(JSON.stringify({ error: 'down' }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+        });
+      }
+      if (mode === '429') {
+        return new Response(JSON.stringify({ error: 'rate limited' }), {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': pageOrigin,
+            'Retry-After': '75'
+          }
+        });
+      }
+      return new Response(JSON.stringify({ ac: [], msg: 'ok', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  // 1st error -> 12s exact retry
+  await harness.flushAsync();
+  assert.equal(pollCount, 1);
+  assert.match(harness.getElementById('quiet-connection-note').textContent, /12s/);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 12000).length, 1);
+
+  // 2nd error -> 24s backoff (with ±10% jitter: 21600..26400)
+  await harness.triggerTimeout(12000);
+  assert.equal(pollCount, 2);
+  assert.match(harness.getElementById('quiet-connection-note').textContent, /24s/);
+  const pending2 = harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay >= 21600 && t.delay <= 26400);
+  assert.equal(pending2.length, 1, 'expected ~24s backoff timeout');
+
+  // 3rd error with Retry-After: 75 -> 75000ms timeout
+  mode = '429';
+  await harness.triggerTimeout(pending2[0].delay);
+  assert.equal(pollCount, 3);
+  assert.match(harness.getElementById('quiet-connection-note').textContent, /75s/);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 75000).length, 1);
+
+  // Go offline: clears pending retry timeout and displays offline note
+  harness.window.navigator.onLine = false;
+  harness.window.dispatchEvent({ type: 'offline' });
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 75000).length, 0);
+  assert.match(harness.getElementById('quiet-connection-note').textContent, /Offline/i);
+
+  // Come back online -> recovers immediately and returns to 25s Quiet Sky cadence
+  mode = 'ok';
+  harness.window.navigator.onLine = true;
+  harness.window.dispatchEvent({ type: 'online' });
+  await harness.flushAsync();
+  assert.equal(pollCount, 4);
+  assert.equal(harness.getElementById('quiet-connection-note').hidden, true);
+  assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: lazy hydration fetches only active+next flight, negative-caches 503s, and survives radar poll aborts', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  const fiveFlights = {
+    ac: [
+      { hex: 'aa0001', flight: 'TST1', r: 'OE-AA1', t: 'A320', alt_baro: 5000, lat: 48.2080, lon: 16.3940 },
+      { hex: 'aa0002', flight: 'TST2', r: 'OE-AA2', t: 'A320', alt_baro: 5000, lat: 48.2090, lon: 16.3950 },
+      { hex: 'aa0003', flight: 'TST3', r: 'OE-AA3', t: 'A320', alt_baro: 5000, lat: 48.2100, lon: 16.3960 },
+      { hex: 'aa0004', flight: 'TST4', r: 'OE-AA4', t: 'A320', alt_baro: 5000, lat: 48.2110, lon: 16.3970 },
+      { hex: 'aa0005', flight: 'TST5', r: 'OE-AA5', t: 'A320', alt_baro: 5000, lat: 48.2120, lon: 16.3980 }
+    ]
+  };
+
+  const metaCalls = [];
+  const photoCalls = [];
+  let resolveSlowMeta = null;
+  let slowMetaSignal = null;
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day', radiusKm: 20 })
+    },
+    interceptFetch: async (reqUrl, init, logEntry) => {
+      if (reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) {
+        logEntry.corsOk = true;
+        return new Response(JSON.stringify(fiveFlights), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+        });
+      }
+      return null;
+    },
+    externalMocks: async (url, init) => {
+      if (url.hostname === 'api.adsbdb.com') {
+        metaCalls.push(url.pathname);
+        if (url.pathname.includes('aa0001')) {
+          slowMetaSignal = init.signal;
+          return new Promise((resolve) => {
+            resolveSlowMeta = () => resolve(new Response(JSON.stringify({
+              response: {
+                aircraft: { registration: 'OE-AA1', icao_type: 'A320', type: 'Airbus A320' },
+                flightroute: {
+                  callsign_iata: 'OS1',
+                  airline: { name: 'Austrian' },
+                  origin: { iata_code: 'VIE', municipality: 'Wien' },
+                  destination: { iata_code: 'ZRH', municipality: 'Zürich' }
+                }
+              }
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          });
+        }
+        return new Response(JSON.stringify({ error: 'busy' }), { status: 503 });
+      }
+      if (url.hostname === 'api.planespotters.net') {
+        photoCalls.push(url.pathname);
+        if (url.pathname.includes('aa0001')) {
+          return new Response(JSON.stringify({
+            photos: [{
+              thumbnail_large: { src: 'javascript:alert(1)' },
+              photographer: 'Tester',
+              link: 'javascript:alert(2)'
+            }]
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ error: 'busy' }), { status: 503 });
+      }
+      return null;
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Only active (aa0001) + next (aa0002) should be requested, NOT aa0003..aa0005
+  assert.deepEqual(metaCalls.sort(), ['/v0/aircraft/aa0001', '/v0/aircraft/aa0002']);
+  assert.deepEqual(photoCalls.sort(), ['/pub/photos/hex/aa0001', '/pub/photos/hex/aa0002']);
+  assert.ok(slowMetaSignal && slowMetaSignal.aborted === false);
+
+  // Fire a new 12s radar poll directly (without flushAsync blocking on slowMeta) while aa0001 metadata is still pending
+  const nextPoll = harness.timeouts.find((t) => !t.cleared && !t.fired && t.delay === 12000);
+  assert.ok(nextPoll, 'should schedule 12s radar poll timeout');
+  nextPoll.fired = true;
+  nextPoll.cleared = true;
+  nextPoll.fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slowMetaSignal.aborted, false, 'radar refresh must not abort in-flight enrichment');
+
+  // aa0002 got 503 -> must be negative-cached (NOT retried on the 2nd radar poll)
+  assert.equal(metaCalls.filter((p) => p.includes('aa0002')).length, 1);
+  assert.equal(photoCalls.filter((p) => p.includes('aa0002')).length, 1);
+
+  // Resolve slow metadata and ensure unsafe javascript: photo/link were stripped
+  resolveSlowMeta?.();
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('aircraft-photo').hidden, true);
+  assert.equal(harness.getElementById('photo-credit').hidden, true);
+  assert.equal(harness.getElementById('tel-airline').textContent, 'Austrian');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: corrupted localStorage settings, debounced cache persist, and failed thumb dedup', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let requestedUrl = '';
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({
+        locationName: null,
+        lat: null,
+        lon: 'invalid',
+        radiusKm: false,
+        units: 'furlongs',
+        nightMode: 'auto',
+        nightStart: '22:30',
+        nightEnd: '22:30',
+        demoMode: 'yes',
+        demoView: 'broken'
+      }),
+      luftraum_last_flight_v1: JSON.stringify({
+        hex: '4408df',
+        flightNum: 'OS 451',
+        typeText: 'A320 · OE-LBZ',
+        routeText: 'VIE → LHR',
+        thumbSrc: 'https://t.plnspttrs.net/broken.jpg',
+        timestamp: Date.now()
+      })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      requestedUrl = reqUrl;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({ ac: [], msg: 'empty', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+
+  // lat: null must fall back to Vienna 48.2077 (NOT 0.0000), locationName: null to KEGELGASSE, equal nightStart/End -> day
+  assert.equal(requestedUrl, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/3');
+  assert.equal(harness.getElementById('airspace-label-quiet').textContent, 'KEGELGASSE');
+  assert.equal(harness.document.documentElement.dataset.theme, 'day');
+
+  // Verify failed thumbnail in Quiet Sky is NOT re-assigned on subsequent renders
+  const lastThumb = harness.getElementById('last-thumb-img');
+  assert.equal(lastThumb.src, 'https://t.plnspttrs.net/broken.jpg');
+  lastThumb.dispatchEvent({ type: 'error' });
+  assert.equal(lastThumb.hidden, true);
+  await harness.triggerTimeout(25000);
+  assert.equal(lastThumb.hidden, true);
+  assert.equal(lastThumb.getAttribute('src'), null);
+
+  // Verify FOUC script agrees with app.js when nightStart === nightEnd
+  const foucMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(foucMatch, 'inline FOUC script should exist');
+  const mockDoc = {
+    documentElement: { dataset: {} },
+    querySelector: () => ({ content: '' })
+  };
+  const fn = new Function('localStorage', 'document', foucMatch[1]);
+  fn(harness.localStorage, mockDoc);
+  assert.equal(mockDoc.documentElement.dataset.theme, 'day');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: TtlCache debounces localStorage writes (flushes on pagehide) and recordLastFlight skips redundant writes', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify(FLIGHT_POLL_1), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  const writes = [];
+  const origSetItem = harness.localStorage.setItem.bind(harness.localStorage);
+  harness.localStorage.setItem = (k, v) => {
+    writes.push(k);
+    return origSetItem(k, v);
+  };
+
+  await harness.flushAsync();
+  // TtlCache write should be debounced (not written synchronously yet)
+  assert.equal(writes.filter((k) => k === 'luftraum_cache_v1').length, 0);
+
+  // Subsequent poll for identical flight should NOT re-write luftraum_last_flight_v1
+  const lastWritesBefore = writes.filter((k) => k === 'luftraum_last_flight_v1').length;
+  await harness.triggerTimeout(12000);
+  const lastWritesAfter = writes.filter((k) => k === 'luftraum_last_flight_v1').length;
+  assert.equal(lastWritesAfter, lastWritesBefore, 'unchanged flight should not rewrite lastFlight on every 12s poll');
+
+  // pagehide flushes debounced cache immediately in a single write
+  harness.window.dispatchEvent({ type: 'pagehide' });
+  assert.equal(writes.filter((k) => k === 'luftraum_cache_v1').length, 1);
   assert.equal(harness.runtimeErrors.length, 0);
 });

@@ -11,10 +11,18 @@
   const LAST_FLIGHT_KEY = 'luftraum_last_flight_v1';
 
   const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-  const POLL_INTERVAL_MS = 12 * 1000;  // 12 seconds
+  const POLL_INTERVAL_MS = 12 * 1000;  // 12 seconds (active flights)
+  const POLL_QUIET_INTERVAL_MS = 25 * 1000; // 25 seconds (quiet sky, daytime)
+  const POLL_NIGHT_INTERVAL_MS = 45 * 1000; // 45 seconds (quiet sky, night window)
+  const POLL_BACKOFF_MAX_MS = 120 * 1000; // 2 minutes max retry backoff
+  const RETRY_AFTER_MAX_MS = 10 * 60 * 1000; // 10 minutes cap for Retry-After
+  const ENRICH_ERROR_TTL_MS = 3 * 60 * 1000; // 3 minutes negative cache for transient API errors
+  const CACHE_PERSIST_DEBOUNCE_MS = 1500;
+  const LAST_FLIGHT_TOUCH_INTERVAL_MS = 60 * 1000;
   const ROTATION_INTERVAL_MS = 10 * 1000; // 10 seconds
   const REQUEST_TIMEOUT_MS = 7000;
   const MAX_CACHE_ENTRIES = 200;
+  const MAX_FAILED_THUMB_URLS = 100;
   const STANDBY_TAP_COUNT = 5;
   const STANDBY_TAP_WINDOW_MS = 2500;
   const POWER_LONG_PRESS_MS = 1100;
@@ -72,6 +80,8 @@
       this.storageKey = storageKey;
       this.defaultTtlMs = defaultTtlMs;
       this.memory = new Map();
+      this.persistTimerId = null;
+      this.dirty = false;
       this.load();
     }
 
@@ -97,8 +107,30 @@
       try {
         const obj = Object.fromEntries(this.memory);
         localStorage.setItem(this.storageKey, JSON.stringify(obj));
+        this.dirty = false;
       } catch (_err) {
         // Ignore storage quota / private mode restrictions
+      }
+    }
+
+    schedulePersist() {
+      this.dirty = true;
+      if (this.persistTimerId !== null) return;
+      this.persistTimerId = setTimeout(() => {
+        this.persistTimerId = null;
+        if (this.dirty) {
+          this.persist();
+        }
+      }, CACHE_PERSIST_DEBOUNCE_MS);
+    }
+
+    flushPersist() {
+      if (this.persistTimerId !== null) {
+        clearTimeout(this.persistTimerId);
+        this.persistTimerId = null;
+      }
+      if (this.dirty) {
+        this.persist();
       }
     }
 
@@ -107,7 +139,7 @@
       if (!entry) return null;
       if (entry.expiresAt <= Date.now()) {
         this.memory.delete(key);
-        this.persist();
+        this.schedulePersist();
         return null;
       }
       return entry.value;
@@ -125,10 +157,15 @@
       }
       this.memory.delete(key);
       this.memory.set(key, { value, expiresAt: now + ttlMs });
-      this.persist();
+      this.schedulePersist();
     }
 
     clear() {
+      if (this.persistTimerId !== null) {
+        clearTimeout(this.persistTimerId);
+        this.persistTimerId = null;
+      }
+      this.dirty = false;
       this.memory.clear();
       try {
         localStorage.removeItem(this.storageKey);
@@ -139,6 +176,8 @@
   }
 
   const cache = new TtlCache(CACHE_KEY, CACHE_TTL_MS);
+  const enrichErrorBackoff = new Map();
+  const failedThumbUrls = new Set();
   const inFlightMeta = new Map();
   const inFlightPhoto = new Map();
 
@@ -155,8 +194,11 @@
   let lastSuccessTimestamp = 0;
 
   let pollTimerId = null;
+  let pollGeneration = 0;
+  let consecutivePollErrors = 0;
   let rotationTimerId = null;
   let clockTimerId = null;
+  let themeTimerId = null;
   let demoCycleStep = 0; // 0 = flight 1, 1 = flight 2, 2 = quiet sky
   let demoCycleTimerId = null;
   let wakeLockSentinel = null;
@@ -168,6 +210,7 @@
   let powerHoldStart = { x: 0, y: 0 };
   let suppressNextPowerClick = false;
   let radarAbortController = null;
+  let enrichAbortController = null;
   let swRegistration = null;
   let lastSwUpdateCheck = 0;
 
@@ -175,6 +218,8 @@
   // DOM References
   // --------------------------------------------------------------------------
   const dom = {
+    colorSchemeMeta: document.querySelector('meta[name="color-scheme"]'),
+    themeColorMeta: document.querySelector('meta[name="theme-color"]'),
     stage: document.getElementById('app-stage'),
     viewActive: document.getElementById('view-active'),
     viewQuiet: document.getElementById('view-quiet'),
@@ -278,17 +323,55 @@
   // --------------------------------------------------------------------------
   // Persistence Helpers
   // --------------------------------------------------------------------------
+  const VALID_UNITS = new Set(['metric', 'aviation']);
+  const VALID_NIGHT_MODES = new Set(['auto', 'day', 'night']);
+  const VALID_DEMO_VIEWS = new Set(['active', 'quiet', 'cycle']);
+
+  function parseTimeSetting(raw, fallback) {
+    if (typeof raw !== 'string') return fallback;
+    const trimmed = raw.trim();
+    const m = trimmed.match(/^(\d{2}):(\d{2})$/);
+    if (!m) return fallback;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+      return fallback;
+    }
+    return trimmed;
+  }
+
+  function parseClampedSetting(raw, min, max, fallback) {
+    if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
+      return fallback;
+    }
+    return clampNumber(Number(raw), min, max, fallback);
+  }
+
   function loadSettings() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (!raw) return structuredClone(DEFAULT_SETTINGS);
       const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return structuredClone(DEFAULT_SETTINGS);
+      }
+      const locationName = typeof parsed.locationName === 'string' && parsed.locationName.trim()
+        ? parsed.locationName.trim().slice(0, 28)
+        : DEFAULT_SETTINGS.locationName;
       return {
-        ...DEFAULT_SETTINGS,
-        ...parsed,
-        lat: clampNumber(Number(parsed.lat), -90, 90, DEFAULT_SETTINGS.lat),
-        lon: clampNumber(Number(parsed.lon), -180, 180, DEFAULT_SETTINGS.lon),
-        radiusKm: clampNumber(Number(parsed.radiusKm), 1, 200, DEFAULT_SETTINGS.radiusKm)
+        locationName,
+        lat: parseClampedSetting(parsed.lat, -90, 90, DEFAULT_SETTINGS.lat),
+        lon: parseClampedSetting(parsed.lon, -180, 180, DEFAULT_SETTINGS.lon),
+        radiusKm: parseClampedSetting(parsed.radiusKm, 1, 200, DEFAULT_SETTINGS.radiusKm),
+        hideCruise: typeof parsed.hideCruise === 'boolean' ? parsed.hideCruise : DEFAULT_SETTINGS.hideCruise,
+        units: VALID_UNITS.has(parsed.units) ? parsed.units : DEFAULT_SETTINGS.units,
+        nightMode: VALID_NIGHT_MODES.has(parsed.nightMode) ? parsed.nightMode : DEFAULT_SETTINGS.nightMode,
+        nightStart: parseTimeSetting(parsed.nightStart, DEFAULT_SETTINGS.nightStart),
+        nightEnd: parseTimeSetting(parsed.nightEnd, DEFAULT_SETTINGS.nightEnd),
+        demoMode: typeof parsed.demoMode === 'boolean' ? parsed.demoMode : DEFAULT_SETTINGS.demoMode,
+        demoView: VALID_DEMO_VIEWS.has(parsed.demoView) ? parsed.demoView : DEFAULT_SETTINGS.demoView,
+        corsProxy: typeof parsed.corsProxy === 'string' ? normalizeHttpBaseUrl(parsed.corsProxy) : '',
+        airplanesApiKey: typeof parsed.airplanesApiKey === 'string' ? parsed.airplanesApiKey.trim() : ''
       };
     } catch (_err) {
       return structuredClone(DEFAULT_SETTINGS);
@@ -308,7 +391,14 @@
     try {
       const raw = localStorage.getItem(LAST_FLIGHT_KEY);
       if (!raw) return null;
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.hex !== 'string') {
+        return null;
+      }
+      return {
+        ...parsed,
+        thumbSrc: sanitizeHttpsUrl(parsed.thumbSrc) || null
+      };
     } catch (_err) {
       return null;
     }
@@ -333,11 +423,12 @@
   // --------------------------------------------------------------------------
   function isTimeInNightWindow(now, startStr, endStr) {
     const toMins = (str) => {
-      const parts = String(str || '').split(':');
+      if (typeof str !== 'string') return NaN;
+      const parts = str.split(':');
       if (parts.length !== 2) return NaN;
       const h = Number(parts[0]);
       const m = Number(parts[1]);
-      if (!Number.isInteger(h) || !Number.isInteger(m)) return NaN;
+      if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return NaN;
       return h * 60 + m;
     };
     const start = toMins(startStr);
@@ -358,15 +449,18 @@
       nextNight = isTimeInNightWindow(now, settings.nightStart, settings.nightEnd);
     }
 
-    if (nextNight !== isNightActive || document.documentElement.dataset.theme !== (nextNight ? 'night' : 'day')) {
+    const nextTheme = nextNight ? 'night' : 'day';
+    if (nextNight !== isNightActive || document.documentElement.dataset.theme !== nextTheme) {
       isNightActive = nextNight;
-      document.documentElement.dataset.theme = nextNight ? 'night' : 'day';
-      const csMeta = document.querySelector('meta[name="color-scheme"]');
-      if (csMeta) csMeta.content = nextNight ? 'dark' : 'light';
+      document.documentElement.dataset.theme = nextTheme;
+      const nextColorScheme = nextNight ? 'dark' : 'light';
+      if (dom.colorSchemeMeta && dom.colorSchemeMeta.content !== nextColorScheme) {
+        dom.colorSchemeMeta.content = nextColorScheme;
+      }
     }
-    const tcMeta = document.querySelector('meta[name="theme-color"]');
-    if (tcMeta) {
-      tcMeta.content = isStandby ? '#000000' : (nextNight ? '#0B0B0B' : '#F4F2EE');
+    const nextThemeColor = isStandby ? '#000000' : (nextNight ? '#0B0B0B' : '#F4F2EE');
+    if (dom.themeColorMeta && dom.themeColorMeta.content !== nextThemeColor) {
+      dom.themeColorMeta.content = nextThemeColor;
     }
   }
 
@@ -529,6 +623,87 @@
     return controller.signal;
   }
 
+  function sanitizeHttpsUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+        return '';
+      }
+      return parsed.href;
+    } catch (_err) {
+      return '';
+    }
+  }
+
+  function parseRetryAfterMs(headerVal) {
+    if (!headerVal) return null;
+    const trimmed = String(headerVal).trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const sec = Number(trimmed);
+      if (Number.isFinite(sec) && sec >= 0) {
+        return Math.min(RETRY_AFTER_MAX_MS, Math.max(POLL_INTERVAL_MS, sec * 1000));
+      }
+    }
+    const ts = Date.parse(trimmed);
+    if (Number.isFinite(ts)) {
+      const delta = ts - Date.now();
+      if (delta > 0) {
+        return Math.min(RETRY_AFTER_MAX_MS, Math.max(POLL_INTERVAL_MS, delta));
+      }
+    }
+    return null;
+  }
+
+  function computeRetryDelayMs(errorCount, retryAfterMs = null, withJitter = true) {
+    if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+      return Math.min(RETRY_AFTER_MAX_MS, Math.max(POLL_INTERVAL_MS, Math.round(retryAfterMs)));
+    }
+    const exp = Math.min(POLL_BACKOFF_MAX_MS, POLL_INTERVAL_MS * (2 ** Math.max(0, errorCount - 1)));
+    if (!withJitter || errorCount <= 1) {
+      return exp;
+    }
+    return Math.min(POLL_BACKOFF_MAX_MS, Math.round(exp * (0.9 + Math.random() * 0.2)));
+  }
+
+  function setEnrichBackoff(cacheKey, retryAfterMs = null) {
+    const ttl = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.min(RETRY_AFTER_MAX_MS, Math.max(ENRICH_ERROR_TTL_MS, retryAfterMs))
+      : ENRICH_ERROR_TTL_MS;
+    const now = Date.now();
+    if (enrichErrorBackoff.size >= MAX_CACHE_ENTRIES) {
+      for (const [k, exp] of enrichErrorBackoff.entries()) {
+        if (exp <= now) enrichErrorBackoff.delete(k);
+      }
+      if (enrichErrorBackoff.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = enrichErrorBackoff.keys().next().value;
+        if (oldestKey !== undefined) enrichErrorBackoff.delete(oldestKey);
+      }
+    }
+    enrichErrorBackoff.set(cacheKey, now + ttl);
+  }
+
+  function isEnrichBackedOff(cacheKey) {
+    const exp = enrichErrorBackoff.get(cacheKey);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      enrichErrorBackoff.delete(cacheKey);
+      return false;
+    }
+    return true;
+  }
+
+  function recordFailedThumbUrl(url) {
+    if (!url) return;
+    if (failedThumbUrls.size >= MAX_FAILED_THUMB_URLS) {
+      const oldest = failedThumbUrls.values().next().value;
+      if (oldest !== undefined) failedThumbUrls.delete(oldest);
+    }
+    failedThumbUrls.add(url);
+  }
+
   function isAbortError(err) {
     return err?.name === 'AbortError';
   }
@@ -543,6 +718,9 @@
     if (!response.ok) {
       const err = new Error(`HTTP ${response.status}`);
       err.status = response.status;
+      if (response.status === 429 || response.status === 503) {
+        err.retryAfterMs = parseRetryAfterMs(response.headers?.get?.('Retry-After'));
+      }
       throw err;
     }
     return await response.json();
@@ -558,6 +736,7 @@
     try {
       const data = await fetchJsonWithTimeout(adsbUrl, REQUEST_TIMEOUT_MS, null, externalSignal);
       apiErrorNote = '';
+      consecutivePollErrors = 0;
       lastSuccessTimestamp = Date.now();
       return { source: 'adsb.lol', ac: Array.isArray(data?.ac) ? data.ac : [] };
     } catch (primaryErr) {
@@ -570,6 +749,7 @@
           const fallbackUrl = `https://api.airplanes.live/v2/point/${lat}/${lon}/${radiusNm}`;
           const data = await fetchJsonWithTimeout(fallbackUrl, REQUEST_TIMEOUT_MS, { 'X-API-Key': apiKey }, externalSignal);
           apiErrorNote = '';
+          consecutivePollErrors = 0;
           lastSuccessTimestamp = Date.now();
           return { source: 'airplanes.live', ac: Array.isArray(data?.ac) ? data.ac : [] };
         } catch (_fallbackErr) {
@@ -577,9 +757,12 @@
         }
       }
 
+      consecutivePollErrors += 1;
+      const retryDelayMs = computeRetryDelayMs(consecutivePollErrors, primaryErr?.retryAfterMs, false);
+      const retrySec = Math.round(retryDelayMs / 1000);
       apiErrorNote = primaryErr?.status === 403
-        ? 'Worker-Proxy: Origin blockiert (403) · Retry 12s'
-        : 'Proxy/API-Verbindung gestört · Retry alle 12s';
+        ? `Worker-Proxy: Origin blockiert (403) · Retry ${retrySec}s`
+        : `Proxy/API-Verbindung gestört · Retry in ${retrySec}s`;
       throw primaryErr;
     }
   }
@@ -637,6 +820,7 @@
     const cacheKey = `meta:${cleanHex}:${cleanCall}`;
     const cached = cache.get(cacheKey);
     if (cached !== null) return cached;
+    if (isEnrichBackedOff(cacheKey)) return null;
 
     if (inFlightMeta.has(cacheKey)) {
       return inFlightMeta.get(cacheKey);
@@ -671,6 +855,7 @@
             // Route fallback optional
           }
         }
+        enrichErrorBackoff.delete(cacheKey);
         cache.set(cacheKey, normalized);
         return normalized;
       } catch (err) {
@@ -691,8 +876,12 @@
               // Ignore
             }
           }
+          enrichErrorBackoff.delete(cacheKey);
           cache.set(cacheKey, fallbackResult);
           return fallbackResult;
+        }
+        if (!isAbortError(err) && !externalSignal?.aborted) {
+          setEnrichBackoff(cacheKey, err?.retryAfterMs);
         }
         return null;
       } finally {
@@ -711,6 +900,7 @@
     const cacheKey = `photo:${cleanHex}`;
     const cached = cache.get(cacheKey);
     if (cached !== null) return cached;
+    if (isEnrichBackedOff(cacheKey)) return null;
 
     if (inFlightPhoto.has(cacheKey)) {
       return inFlightPhoto.get(cacheKey);
@@ -721,21 +911,28 @@
       try {
         const json = await fetchJsonWithTimeout(url, 6500, null, externalSignal);
         const first = Array.isArray(json?.photos) ? json.photos[0] : null;
-        const src = first?.thumbnail_large?.src || first?.thumbnail?.src || null;
+        const rawSrc = first?.thumbnail_large?.src || first?.thumbnail?.src || '';
+        const src = sanitizeHttpsUrl(rawSrc) || null;
+        const link = sanitizeHttpsUrl(first?.link) || 'https://www.planespotters.net/';
         const result = src
           ? {
               src,
               photographer: first.photographer || '',
-              link: first.link || 'https://www.planespotters.net/'
+              link
             }
           : { src: null };
+        enrichErrorBackoff.delete(cacheKey);
         cache.set(cacheKey, result);
         return result;
       } catch (err) {
         if (err && err.status === 404) {
           const empty = { src: null };
+          enrichErrorBackoff.delete(cacheKey);
           cache.set(cacheKey, empty);
           return empty;
+        }
+        if (!isAbortError(err) && !externalSignal?.aborted) {
+          setEnrichBackoff(cacheKey, err?.retryAfterMs);
         }
         return null;
       } finally {
@@ -869,28 +1066,109 @@
   // --------------------------------------------------------------------------
   // Polling & Refresh Pipeline
   // --------------------------------------------------------------------------
-  function abortActiveFetches() {
+  function abortRadarFetch() {
     if (radarAbortController) {
-      radarAbortController.abort(new DOMException('Superseded or entered standby', 'AbortError'));
+      radarAbortController.abort(new DOMException('Superseded or paused', 'AbortError'));
       radarAbortController = null;
     }
   }
 
-  async function refreshRadar() {
-    if (isStandby) return;
-    if (settings.demoMode) {
-      applyDemoState();
+  function abortActiveFetches() {
+    abortRadarFetch();
+    if (enrichAbortController) {
+      enrichAbortController.abort(new DOMException('Entered standby or hidden', 'AbortError'));
+      enrichAbortController = null;
+    }
+  }
+
+  function getEnrichSignal() {
+    if (!enrichAbortController || enrichAbortController.signal.aborted) {
+      enrichAbortController = new AbortController();
+    }
+    return enrichAbortController.signal;
+  }
+
+  function getHydrationTargets(flights) {
+    if (!Array.isArray(flights) || flights.length === 0) return [];
+    const currentIdx = flights.findIndex((f) => f.hex === selectedHex);
+    const idx = currentIdx === -1 ? 0 : currentIdx;
+    const targets = [flights[idx]];
+    if (flights.length > 1) {
+      targets.push(flights[(idx + 1) % flights.length]);
+    }
+    return targets;
+  }
+
+  function clearPollTimer() {
+    if (pollTimerId !== null) {
+      clearTimeout(pollTimerId);
+      pollTimerId = null;
+    }
+  }
+
+  function canRunBackgroundLoops() {
+    return !isStandby && document.visibilityState !== 'hidden';
+  }
+
+  function computeNextPollDelayMs(result) {
+    if (settings.demoMode) return null;
+    if (navigator.onLine === false) return null;
+    if (result && !result.ok) {
+      return computeRetryDelayMs(consecutivePollErrors, result.retryAfterMs, true);
+    }
+    if (activeFlights.length > 0) {
+      return POLL_INTERVAL_MS;
+    }
+    return isNightActive ? POLL_NIGHT_INTERVAL_MS : POLL_QUIET_INTERVAL_MS;
+  }
+
+  function scheduleNextPoll(delayMs, generation = pollGeneration) {
+    clearPollTimer();
+    if (delayMs === null || generation !== pollGeneration || !canRunBackgroundLoops()) {
       return;
     }
+    pollTimerId = setTimeout(() => {
+      pollTimerId = null;
+      if (generation !== pollGeneration || !canRunBackgroundLoops()) return;
+      runPollCycle();
+    }, delayMs);
+  }
 
-    abortActiveFetches();
+  function runPollCycle() {
+    if (!canRunBackgroundLoops()) return Promise.resolve();
+    clearPollTimer();
+    const generation = ++pollGeneration;
+    return refreshRadar().then((result) => {
+      if (generation !== pollGeneration || !canRunBackgroundLoops() || result?.aborted) {
+        return;
+      }
+      const nextDelay = computeNextPollDelayMs(result);
+      scheduleNextPoll(nextDelay, generation);
+    });
+  }
+
+  async function refreshRadar() {
+    if (!canRunBackgroundLoops()) return { ok: true, aborted: true };
+    if (settings.demoMode) {
+      applyDemoState();
+      return { ok: true, aborted: false };
+    }
+    if (navigator.onLine === false) {
+      apiErrorNote = 'Offline · Pause bis Verbindung besteht';
+      renderCurrentState();
+      return { ok: false, retryAfterMs: null, aborted: true };
+    }
+
+    abortRadarFetch();
     const controller = new AbortController();
     radarAbortController = controller;
     const cycleSignal = controller.signal;
 
     try {
       const { ac } = await fetchLivePoint(cycleSignal);
-      if (isStandby || cycleSignal.aborted) return;
+      if (!canRunBackgroundLoops() || cycleSignal.aborted) {
+        return { ok: true, aborted: true };
+      }
       const filtered = [];
 
       for (const raw of ac) {
@@ -913,27 +1191,37 @@
           selectedHex = activeFlights[0].hex;
         }
         renderCurrentState();
-        // Hydrate metadata & photos asynchronously once per new aircraft
-        hydrateFlights(activeFlights, cycleSignal);
+        // Lazy-hydrate only the active flight + next flight in rotation
+        hydrateFlights(getHydrationTargets(activeFlights), getEnrichSignal());
       } else {
         selectedHex = null;
         renderCurrentState();
       }
-    } catch (_err) {
-      if (isStandby || cycleSignal.aborted) return;
+      return { ok: true, retryAfterMs: null, aborted: false };
+    } catch (err) {
+      if (!canRunBackgroundLoops() || cycleSignal.aborted || isAbortError(err)) {
+        return { ok: false, retryAfterMs: null, aborted: true };
+      }
       // Keep rendering quiet or existing state on transient API outage
       renderCurrentState();
+      return { ok: false, retryAfterMs: err?.retryAfterMs ?? null, aborted: false };
+    } finally {
+      if (radarAbortController === controller) {
+        radarAbortController = null;
+      }
     }
   }
 
-  async function hydrateFlights(flights, cycleSignal = null) {
+  async function hydrateFlights(flights, enrichSignal = null) {
+    if (!Array.isArray(flights) || flights.length === 0) return;
     await Promise.all(
       flights.map(async (flight) => {
+        if (!flight || flight.isDemo) return;
         const [meta, photo] = await Promise.all([
-          fetchAircraftMetadata(flight.hex, flight.callsign, cycleSignal),
-          fetchAircraftPhoto(flight.hex, cycleSignal)
+          flight.meta ? Promise.resolve(flight.meta) : fetchAircraftMetadata(flight.hex, flight.callsign, enrichSignal),
+          flight.photo ? Promise.resolve(flight.photo) : fetchAircraftPhoto(flight.hex, enrichSignal)
         ]);
-        if (isStandby || cycleSignal?.aborted) return;
+        if (!canRunBackgroundLoops() || enrichSignal?.aborted) return;
 
         let changed = false;
         if (meta && !flight.meta) {
@@ -950,8 +1238,6 @@
 
         if (changed && flight.hex === selectedHex) {
           renderActiveFlight(flight, false);
-        }
-        if (flight.hex === selectedHex) {
           recordLastFlight(flight);
         }
       })
@@ -959,11 +1245,8 @@
   }
 
   function applyDemoState() {
-    if (isStandby) return;
-    abortActiveFetches();
-    const controller = new AbortController();
-    radarAbortController = controller;
-    const cycleSignal = controller.signal;
+    if (!canRunBackgroundLoops()) return;
+    abortRadarFetch();
     const demoAll = getDemoFlights();
 
     // Ensure if user radius < 3.5 km in settings, demo flights still show nicely by clamping demo display fallback
@@ -1023,17 +1306,17 @@
     }
 
     renderCurrentState();
-    // Try fetching real planespotters photos for OE-LBZ (4408df) and A6-EGO (896210)
+    // Try fetching real planespotters photos for displayed + next demo flight (negative-cached on failure)
+    const enrichSignal = getEnrichSignal();
     Promise.all(
-      activeFlights.map(async (f) => {
-        const photo = await fetchAircraftPhoto(f.hex, cycleSignal);
-        if (isStandby || cycleSignal.aborted) return;
+      getHydrationTargets(activeFlights).map(async (f) => {
+        if (f.photo) return;
+        const photo = await fetchAircraftPhoto(f.hex, enrichSignal);
+        if (!canRunBackgroundLoops() || enrichSignal.aborted) return;
         if (photo && !f.photo) {
           f.photo = photo;
           if (f.hex === selectedHex) {
             renderActiveFlight(f, false);
-          }
-          if (f.hex === selectedHex) {
             recordLastFlight(f);
           }
         }
@@ -1055,16 +1338,34 @@
       flight.meta?.origin && flight.meta?.destination
         ? `${flight.meta.origin.iata} → ${flight.meta.destination.iata}`
         : 'Lokaler Überflug';
+    const thumbSrc = sanitizeHttpsUrl(flight.photo?.src) || null;
+    const silhouetteKind = silhouetteKindForType(flight.icaoType, flight.category);
+    const isDemo = Boolean(flight.isDemo);
+    const now = Date.now();
+
+    const isSame =
+      lastFlight &&
+      lastFlight.hex === flight.hex &&
+      lastFlight.flightNum === flightNum &&
+      lastFlight.typeText === (typeText || 'Unbekannt') &&
+      lastFlight.routeText === routeText &&
+      (lastFlight.thumbSrc || null) === thumbSrc &&
+      lastFlight.silhouetteKind === silhouetteKind &&
+      Boolean(lastFlight.isDemo) === isDemo;
+
+    if (isSame && now - (lastFlight.timestamp || 0) < LAST_FLIGHT_TOUCH_INTERVAL_MS) {
+      return;
+    }
 
     saveLastFlight({
       hex: flight.hex,
       flightNum,
       typeText: typeText || 'Unbekannt',
       routeText,
-      thumbSrc: flight.photo?.src || null,
-      silhouetteKind: silhouetteKindForType(flight.icaoType, flight.category),
-      timestamp: Date.now(),
-      isDemo: Boolean(flight.isDemo)
+      thumbSrc,
+      silhouetteKind,
+      timestamp: now,
+      isDemo
     });
   }
 
@@ -1184,6 +1485,7 @@
       lastViewMode = 'quiet';
       lastRenderedHex = null;
     }
+    syncClockTimer();
   }
 
   function renderActiveFlight(flight, updatePills = true) {
@@ -1238,20 +1540,21 @@
     dom.silhouettePath.setAttribute('d', SILHOUETTE_PATHS[silKind] || SILHOUETTE_PATHS.jet);
     dom.fallbackTypeTag.textContent = flight.icaoType || 'SILHOUETTE';
 
-    if (flight.photo?.src) {
-      if (dom.aircraftPhoto.dataset.srcLoaded !== flight.photo.src) {
+    const photoSrc = sanitizeHttpsUrl(flight.photo?.src);
+    if (photoSrc && !failedThumbUrls.has(photoSrc)) {
+      if (dom.aircraftPhoto.dataset.srcLoaded !== photoSrc) {
         dom.aircraftPhoto.hidden = true;
         dom.aircraftFallback.hidden = false;
-        dom.aircraftPhoto.dataset.srcLoaded = flight.photo.src;
+        dom.aircraftPhoto.dataset.srcLoaded = photoSrc;
         dom.aircraftPhoto.alt = `${flight.typeDesc || flight.icaoType || 'Flugzeug'} ${flight.registration || ''}`.trim();
-        dom.aircraftPhoto.src = flight.photo.src;
+        dom.aircraftPhoto.src = photoSrc;
       } else if (dom.aircraftPhoto.complete && dom.aircraftPhoto.naturalWidth > 0) {
         dom.aircraftPhoto.hidden = false;
         dom.aircraftFallback.hidden = true;
       }
       if (flight.photo.photographer) {
         dom.photoCreditLink.textContent = `© ${flight.photo.photographer} · Planespotters`;
-        dom.photoCreditLink.href = flight.photo.link || 'https://www.planespotters.net/';
+        dom.photoCreditLink.href = sanitizeHttpsUrl(flight.photo.link) || 'https://www.planespotters.net/';
         dom.photoCredit.hidden = false;
       } else {
         dom.photoCredit.hidden = true;
@@ -1421,13 +1724,18 @@
     dom.lastFlightRoute.textContent = lastFlight.routeText;
     dom.lastFlightTime.textContent = formatLastFlightTimestamp(lastFlight.timestamp);
 
-    if (lastFlight.thumbSrc) {
-      dom.lastThumbImg.src = lastFlight.thumbSrc;
+    const thumbSrc = sanitizeHttpsUrl(lastFlight.thumbSrc);
+    if (thumbSrc && !failedThumbUrls.has(thumbSrc)) {
+      if (dom.lastThumbImg.dataset.srcLoaded !== thumbSrc) {
+        dom.lastThumbImg.dataset.srcLoaded = thumbSrc;
+        dom.lastThumbImg.src = thumbSrc;
+      }
       dom.lastThumbImg.hidden = false;
       dom.lastThumbSvg.hidden = true;
     } else {
       dom.lastThumbImg.hidden = true;
       dom.lastThumbImg.removeAttribute('src');
+      delete dom.lastThumbImg.dataset.srcLoaded;
       dom.lastThumbSvg.hidden = false;
     }
   }
@@ -1452,6 +1760,7 @@
     const safeIdx = ((idx % activeFlights.length) + activeFlights.length) % activeFlights.length;
     selectedHex = activeFlights[safeIdx].hex;
     renderCurrentState();
+    hydrateFlights(getHydrationTargets(activeFlights), getEnrichSignal());
   }
 
   function cycleNextFlight() {
@@ -1560,15 +1869,61 @@
     setWakeBadgeState('WAKE STANDBY', false);
   }
 
-  function stopAllTimers() {
-    if (pollTimerId !== null) {
-      clearInterval(pollTimerId);
-      pollTimerId = null;
-    }
+  function stopClockTimers() {
     if (clockTimerId !== null) {
       clearInterval(clockTimerId);
       clockTimerId = null;
     }
+    if (themeTimerId !== null) {
+      clearTimeout(themeTimerId);
+      themeTimerId = null;
+    }
+  }
+
+  function scheduleNextThemeTick() {
+    if (themeTimerId !== null) {
+      clearTimeout(themeTimerId);
+      themeTimerId = null;
+    }
+    if (!canRunBackgroundLoops()) return;
+    const now = new Date();
+    const msToNextMin = Math.max(1050, (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 50);
+    themeTimerId = setTimeout(() => {
+      themeTimerId = null;
+      if (!canRunBackgroundLoops()) return;
+      updateTheme();
+      syncClockTimer();
+    }, msToNextMin);
+  }
+
+  function syncClockTimer() {
+    if (!canRunBackgroundLoops()) {
+      stopClockTimers();
+      return;
+    }
+    if (!dom.viewQuiet.hidden) {
+      if (themeTimerId !== null) {
+        clearTimeout(themeTimerId);
+        themeTimerId = null;
+      }
+      renderClock();
+      if (clockTimerId === null) {
+        clockTimerId = setInterval(renderClock, 1000);
+      }
+    } else {
+      if (clockTimerId !== null) {
+        clearInterval(clockTimerId);
+        clockTimerId = null;
+      }
+      updateTheme();
+      scheduleNextThemeTick();
+    }
+  }
+
+  function stopAllTimers() {
+    pollGeneration += 1;
+    clearPollTimer();
+    stopClockTimers();
     if (demoCycleTimerId !== null) {
       clearInterval(demoCycleTimerId);
       demoCycleTimerId = null;
@@ -1577,15 +1932,10 @@
   }
 
   function startRuntimeTimers() {
-    renderClock();
-    if (clockTimerId === null) {
-      clockTimerId = setInterval(renderClock, 1000);
-    }
+    if (!canRunBackgroundLoops()) return;
+    syncClockTimer();
     syncDemoCycleTimer();
-    refreshRadar();
-    if (pollTimerId === null) {
-      pollTimerId = setInterval(refreshRadar, POLL_INTERVAL_MS);
-    }
+    runPollCycle();
   }
 
   function resetStandbyTapFeedback() {
@@ -1619,14 +1969,16 @@
     if (dom.setupDialog?.open) dom.setupDialog.close('');
     if (dom.powerDialog?.open) dom.powerDialog.close('');
 
+    cache.flushPersist();
     abortActiveFetches();
     stopAllTimers();
     releaseWakeLock();
     resetStandbyTapFeedback();
 
     document.documentElement.dataset.standby = 'true';
-    const tcMeta = document.querySelector('meta[name="theme-color"]');
-    if (tcMeta) tcMeta.content = '#000000';
+    if (dom.themeColorMeta && dom.themeColorMeta.content !== '#000000') {
+      dom.themeColorMeta.content = '#000000';
+    }
 
     if (dom.stage) dom.stage.hidden = true;
     if (dom.secretTapZone) dom.secretTapZone.hidden = true;
@@ -1650,6 +2002,7 @@
     if (dom.cornerControls) dom.cornerControls.hidden = false;
 
     updateTheme();
+    consecutivePollErrors = 0;
     acquireWakeLock();
     startRuntimeTimers();
     checkForServiceWorkerUpdate(true);
@@ -1912,6 +2265,8 @@
 
     dom.clearCacheBtn.addEventListener('click', () => {
       cache.clear();
+      enrichErrorBackoff.clear();
+      failedThumbUrls.clear();
       dom.gpsStatusMsg.textContent = '30-Min-Cache geleert.';
     });
 
@@ -1952,7 +2307,8 @@
         }
       }
 
-      refreshRadar();
+      consecutivePollErrors = 0;
+      runPollCycle();
     });
   }
 
@@ -1965,11 +2321,13 @@
       }
     });
     dom.aircraftPhoto.addEventListener('error', () => {
+      recordFailedThumbUrl(dom.aircraftPhoto.dataset.srcLoaded || dom.aircraftPhoto.src);
       dom.aircraftPhoto.hidden = true;
       dom.aircraftFallback.hidden = false;
     });
 
     dom.lastThumbImg.addEventListener('error', () => {
+      recordFailedThumbUrl(dom.lastThumbImg.dataset.srcLoaded || dom.lastThumbImg.src);
       dom.lastThumbImg.hidden = true;
       dom.lastThumbSvg.hidden = false;
     });
@@ -2004,15 +2362,54 @@
       }
     }
 
-    // Re-acquire Wake Lock on visibility return or first interaction (unless in Standby)
+    // Pause timers & flush cache when hidden; resume cleanly when visible (unless in Standby)
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        cache.flushPersist();
+        abortActiveFetches();
+        stopAllTimers();
+        return;
+      }
       if (document.visibilityState === 'visible') {
         if (isStandby) return;
         acquireWakeLock();
         updateTheme();
-        if (!settings.demoMode && Date.now() - lastSuccessTimestamp > POLL_INTERVAL_MS) {
-          refreshRadar();
+        syncClockTimer();
+        syncDemoCycleTimer();
+        syncRotationTimer();
+        if (settings.demoMode) {
+          applyDemoState();
+        } else if (navigator.onLine === false) {
+          apiErrorNote = 'Offline · Pause bis Verbindung besteht';
+          renderCurrentState();
+        } else if (Date.now() - lastSuccessTimestamp > POLL_INTERVAL_MS || activeFlights.length === 0) {
+          runPollCycle();
+        } else {
+          scheduleNextPoll(POLL_INTERVAL_MS, pollGeneration);
         }
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      cache.flushPersist();
+    });
+
+    window.addEventListener('offline', () => {
+      if (isStandby) return;
+      pollGeneration += 1;
+      clearPollTimer();
+      abortRadarFetch();
+      if (!settings.demoMode) {
+        apiErrorNote = 'Offline · Pause bis Verbindung besteht';
+        renderCurrentState();
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (!canRunBackgroundLoops()) return;
+      consecutivePollErrors = 0;
+      if (!settings.demoMode) {
+        runPollCycle();
       }
     });
 

@@ -24,14 +24,21 @@
           var startStr = s.nightStart || '22:30';
           var endStr = s.nightEnd || '06:30';
           var p = function (str) {
+            if (typeof str !== 'string') return NaN;
             var parts = str.split(':');
-            return (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
+            if (parts.length !== 2) return NaN;
+            var h = Number(parts[0]);
+            var m = Number(parts[1]);
+            if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return NaN;
+            return h * 60 + m;
           };
           var now = new Date();
           var cur = now.getHours() * 60 + now.getMinutes();
           var st = p(startStr);
           var en = p(endStr);
-          isNight = st < en ? (cur >= st && cur < en) : (cur >= st || cur < en);
+          isNight = (Number.isFinite(st) && Number.isFinite(en) && st !== en)
+            ? (st < en ? (cur >= st && cur < en) : (cur >= st || cur < en))
+            : false;
         }
         document.documentElement.dataset.theme = isNight ? 'night' : 'day';
         var csMeta = document.querySelector('meta[name="color-scheme"]');

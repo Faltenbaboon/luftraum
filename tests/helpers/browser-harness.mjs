@@ -403,21 +403,25 @@ export function createBrowserHarness({
 
   let nextTimerId = 1;
   const intervals = [];
+  const timeouts = [];
   const activeTimeouts = new Set();
   const docListeners = new Map();
   const winListeners = new Map();
 
   function trackedSetTimeout(fn, delay = 0, ...args) {
     const id = nextTimerId++;
+    const delayMs = Math.max(0, Number(delay) || 0);
     const handle = globalThis.setTimeout(() => {
       activeTimeouts.delete(record);
       if (!record.cleared) {
+        record.fired = true;
         fn(...args);
       }
-    }, Math.max(0, Number(delay) || 0));
+    }, delayMs);
     if (typeof handle.unref === 'function') handle.unref();
-    const record = { id, handle, cleared: false };
+    const record = { id, fn, delay: delayMs, args, handle, cleared: false, fired: false };
     activeTimeouts.add(record);
+    timeouts.push(record);
     return id;
   }
 
@@ -713,6 +717,33 @@ export function createBrowserHarness({
     await flushAsync();
   }
 
+  async function triggerTimeout(delayMs) {
+    const matches = timeouts.filter((t) => !t.cleared && !t.fired && t.delay === delayMs);
+    for (const entry of matches) {
+      entry.fired = true;
+      entry.cleared = true;
+      globalThis.clearTimeout(entry.handle);
+      activeTimeouts.delete(entry);
+      await entry.fn(...entry.args);
+    }
+    await flushAsync();
+  }
+
+  async function triggerNextPollTimeout() {
+    const candidates = timeouts.filter((t) => !t.cleared && !t.fired && t.delay >= 12000 && t.delay <= 600000);
+    const target = candidates[candidates.length - 1];
+    if (!target) {
+      throw new Error('No pending poll timeout found');
+    }
+    target.fired = true;
+    target.cleared = true;
+    globalThis.clearTimeout(target.handle);
+    activeTimeouts.delete(target);
+    await target.fn(...target.args);
+    await flushAsync();
+    return target.delay;
+  }
+
   function destroy() {
     for (const entry of intervals) {
       entry.cleared = true;
@@ -729,11 +760,14 @@ export function createBrowserHarness({
     document: documentObj,
     localStorage,
     intervals,
+    timeouts,
     fetchLog,
     runtimeErrors,
     getElementById: (id) => documentObj.getElementById(id),
     flushAsync,
     triggerInterval,
+    triggerTimeout,
+    triggerNextPollTimeout,
     destroy
   };
 }
