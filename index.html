@@ -115,7 +115,14 @@
               <span id="phase-label-de" class="phase-sub">STEIGFLUG</span>
             </div>
             <div class="status-right">
-              <span id="airspace-label-active" class="airspace-tag">KEGELGASSE</span>
+              <span class="badge-with-icon airspace-badge">
+                <svg class="poempel-icon poempel-icon--outline" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <line x1="12" y1="3" x2="12" y2="12.2"></line>
+                  <path d="M5.6 19.4 V17.4 C5.6 14.2 7.4 12.2 10.2 12.2 H13.8 C16.6 12.2 18.4 14.2 18.4 17.4 V19.4"></path>
+                  <line x1="3.8" y1="19.4" x2="20.2" y2="19.4"></line>
+                </svg>
+                <span id="airspace-label-active" class="airspace-tag">KEGELGASSE</span>
+              </span>
             </div>
           </header>
 
@@ -248,7 +255,14 @@
         </div>
         <div class="footer-right">
           <button type="button" id="demo-to-quiet-btn" class="demo-chip" hidden>QUIET SKY TESTEN</button>
-          <span id="radar-status-text" class="footer-meta">RADIUS 5 KM</span>
+          <span class="badge-with-icon radius-badge">
+            <svg class="poempel-icon poempel-icon--duotone" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <rect x="10.7" y="2.2" width="2.6" height="10.4" rx="1.3" fill="currentColor"></rect>
+              <path class="poempel-cup" d="M9.6 12.4 C9.6 11.7 10.2 11.4 10.8 11.4 H13.2 C13.8 11.4 14.4 11.7 14.4 12.4 V12.9 C17.1 13.3 18.6 15.2 18.7 18.0 H5.3 C5.4 15.2 6.9 13.3 9.6 12.9 Z"></path>
+              <rect class="poempel-cup" x="3.8" y="18.3" width="16.4" height="2.3" rx="1.15"></rect>
+            </svg>
+            <span id="radar-status-text" class="footer-meta">RADIUS 5 KM</span>
+          </span>
           <span id="wake-badge" class="wake-badge" title="Screen Wake Lock">DISPLAY WACH</span>
         </div>
         <div id="rotation-progress" class="rotation-progress" aria-hidden="true"></div>
@@ -259,7 +273,14 @@
     <section id="view-quiet" class="view-quiet" aria-label="Ruhiger Luftraum">
       <header class="quiet-header">
         <div class="quiet-header-left">
-          <span id="airspace-label-quiet" class="airspace-tag">KEGELGASSE</span>
+          <span class="badge-with-icon airspace-badge">
+            <svg class="poempel-icon poempel-icon--outline" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <line x1="12" y1="3" x2="12" y2="12.2"></line>
+              <path d="M5.6 19.4 V17.4 C5.6 14.2 7.4 12.2 10.2 12.2 H13.8 C16.6 12.2 18.4 14.2 18.4 17.4 V19.4"></path>
+              <line x1="3.8" y1="19.4" x2="20.2" y2="19.4"></line>
+            </svg>
+            <span id="airspace-label-quiet" class="airspace-tag">KEGELGASSE</span>
+          </span>
           <span class="status-sep" aria-hidden="true">/</span>
           <span class="quiet-badge">
             <span class="quiet-dot" aria-hidden="true"></span>
@@ -267,7 +288,14 @@
           </span>
         </div>
         <div class="quiet-header-right">
-          <span id="quiet-filter-note" class="quiet-filter-note"></span>
+          <span class="badge-with-icon radius-badge">
+            <svg class="poempel-icon poempel-icon--duotone" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <rect x="10.7" y="2.2" width="2.6" height="10.4" rx="1.3" fill="currentColor"></rect>
+              <path class="poempel-cup" d="M9.6 12.4 C9.6 11.7 10.2 11.4 10.8 11.4 H13.2 C13.8 11.4 14.4 11.7 14.4 12.4 V12.9 C17.1 13.3 18.6 15.2 18.7 18.0 H5.3 C5.4 15.2 6.9 13.3 9.6 12.9 Z"></path>
+              <rect class="poempel-cup" x="3.8" y="18.3" width="16.4" height="2.3" rx="1.15"></rect>
+            </svg>
+            <span id="quiet-filter-note" class="quiet-filter-note"></span>
+          </span>
           <span id="quiet-connection-note" class="quiet-filter-note" hidden></span>
           <span id="wake-badge-quiet" class="wake-badge" title="Screen Wake Lock" hidden>WAKE STANDBY</span>
           <button type="button" id="demo-to-active-btn" class="demo-chip" hidden>DEMO · FLÜGE ANZEIGEN</button>

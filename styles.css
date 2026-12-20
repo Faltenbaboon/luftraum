@@ -357,6 +357,38 @@ input {
   font-weight: 500;
 }
 
+.badge-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+}
+
+.airspace-badge,
+.radius-badge {
+  color: var(--text-muted);
+}
+
+.quiet-header-right .radius-badge {
+  color: var(--text-faint);
+}
+
+.poempel-icon {
+  flex-shrink: 0;
+}
+
+.poempel-icon--outline {
+  opacity: 0.72;
+}
+
+.poempel-icon--duotone {
+  opacity: 0.88;
+}
+
+.poempel-cup {
+  fill: var(--accent);
+}
+
 .airspace-tag {
   color: var(--text-muted);
   font-weight: 500;
