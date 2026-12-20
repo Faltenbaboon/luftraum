@@ -218,7 +218,7 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
   // Verify initial poll hit Worker proxy with Origin and passed CORS
   const workerFetches1 = harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url));
   assert.equal(workerFetches1.length, 1);
-  assert.equal(workerFetches1[0].url, `${workerSrv.url}/v2/point/48.2077/16.3937/3`);
+  assert.equal(workerFetches1[0].url, `${workerSrv.url}/v2/point/48.2077/16.3937/6`);
   assert.equal(workerFetches1[0].originHeaderSent, pageOrigin);
   assert.equal(workerFetches1[0].status, 200);
   assert.equal(workerFetches1[0].acao, pageOrigin);
@@ -245,7 +245,7 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
   assert.equal(workerFetches2.length, 2);
   assert.equal(workerFetches2[1].corsOk, true);
   assert.equal(mockAdsb.requests.length, 2);
-  assert.equal(mockAdsb.requests[1].url, '/v2/point/48.2077/16.3937/3');
+  assert.equal(mockAdsb.requests[1].url, '/v2/point/48.2077/16.3937/6');
 
   assert.equal(harness.getElementById('tel-flight').textContent, 'UAE127');
   assert.equal(harness.getElementById('tel-type').textContent, 'B77W');
@@ -321,7 +321,7 @@ test('E2E: omitting ?proxy= on localhost resolves default http://127.0.0.1:8787 
     f.url.startsWith('http://127.0.0.1:8787/v2/point/')
   );
   assert.equal(defaultProxyCalls.length, 1);
-  assert.equal(defaultProxyCalls[0].url, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/3');
+  assert.equal(defaultProxyCalls[0].url, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/6');
   assert.equal(defaultProxyCalls[0].corsOk, true);
   assert.equal(harness.getElementById('view-active').hidden, false);
   assert.equal(harness.getElementById('tel-flight').textContent, 'AUA451');
@@ -1281,7 +1281,7 @@ test('E2E: corrupted localStorage settings, debounced cache persist, and failed 
   await harness.flushAsync();
 
   // lat: null must fall back to Vienna 48.2077 (NOT 0.0000), locationName: null to KEGELGASSE, equal nightStart/End -> day
-  assert.equal(requestedUrl, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/3');
+  assert.equal(requestedUrl, 'http://127.0.0.1:8787/v2/point/48.2077/16.3937/6');
   assert.equal(harness.getElementById('airspace-label-quiet').textContent, 'KEGELGASSE');
   assert.equal(harness.document.documentElement.dataset.theme, 'day');
 

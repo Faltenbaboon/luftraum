@@ -36,7 +36,7 @@
     locationName: 'Kegelgasse',
     lat: 48.2077,
     lon: 16.3937,
-    radiusKm: 5,
+    radiusKm: 10,
     hideCruise: false,
     units: 'metric', // 'metric' | 'aviation'
     nightMode: 'auto', // 'auto' | 'day' | 'night'
