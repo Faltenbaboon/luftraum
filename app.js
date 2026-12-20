@@ -19,6 +19,7 @@
   const ENRICH_ERROR_TTL_MS = 3 * 60 * 1000; // 3 minutes negative cache for transient API errors
   const CACHE_PERSIST_DEBOUNCE_MS = 1500;
   const LAST_FLIGHT_TOUCH_INTERVAL_MS = 60 * 1000;
+  const STALE_DATA_THRESHOLD_MS = 35 * 1000; // Show stale age badge after 35s without fresh poll
   const ROTATION_INTERVAL_MS = 10 * 1000; // 10 seconds
   const REQUEST_TIMEOUT_MS = 7000;
   const MAX_CACHE_ENTRIES = 200;
@@ -41,11 +42,19 @@
     nightMode: 'auto', // 'auto' | 'day' | 'night'
     nightStart: '22:30',
     nightEnd: '06:30',
+    showSeconds: false,
+    autoStandby: false,
+    autoStandbyStart: '00:30',
+    autoStandbyEnd: '06:30',
     demoMode: false,
     demoView: 'active', // 'active' | 'quiet' | 'cycle'
     corsProxy: '',
     airplanesApiKey: ''
   };
+
+  const VALID_UNITS = new Set(['metric', 'aviation']);
+  const VALID_NIGHT_MODES = new Set(['auto', 'day', 'night']);
+  const VALID_DEMO_VIEWS = new Set(['active', 'quiet', 'cycle']);
 
   const COMPASS_LABELS = ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'];
   const COMPASS_ARROWS = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
@@ -204,6 +213,7 @@
   let wakeLockSentinel = null;
   let isNightActive = false;
   let isStandby = false;
+  let suppressAutoStandbyForWindow = false;
   let standbyTapTimestamps = [];
   let standbyTapResetTimerId = null;
   let powerHoldTimerId = null;
@@ -251,13 +261,20 @@
     optHideCruise: document.getElementById('opt-hide-cruise'),
     optNightStart: document.getElementById('opt-night-start'),
     optNightEnd: document.getElementById('opt-night-end'),
+    optShowSeconds: document.getElementById('opt-show-seconds'),
+    optAutoStandby: document.getElementById('opt-auto-standby'),
+    autoStandbyTimeGroup: document.getElementById('auto-standby-time-group'),
+    optAutoStandbyStart: document.getElementById('opt-auto-standby-start'),
+    optAutoStandbyEnd: document.getElementById('opt-auto-standby-end'),
     optDemoMode: document.getElementById('opt-demo-mode'),
     demoStateGroup: document.getElementById('demo-state-group'),
     optCorsProxy: document.getElementById('opt-cors-proxy'),
     optApiKey: document.getElementById('opt-api-key'),
 
     // Zustand A Elements
+    liveDot: document.getElementById('live-dot'),
     liveSourceTag: document.getElementById('live-source-tag'),
+    staleAgeBadge: document.getElementById('stale-age-badge'),
     phaseBadge: document.getElementById('phase-badge'),
     phaseLabelDe: document.getElementById('phase-label-de'),
     airspaceLabelActive: document.getElementById('airspace-label-active'),
@@ -323,10 +340,6 @@
   // --------------------------------------------------------------------------
   // Persistence Helpers
   // --------------------------------------------------------------------------
-  const VALID_UNITS = new Set(['metric', 'aviation']);
-  const VALID_NIGHT_MODES = new Set(['auto', 'day', 'night']);
-  const VALID_DEMO_VIEWS = new Set(['active', 'quiet', 'cycle']);
-
   function parseTimeSetting(raw, fallback) {
     if (typeof raw !== 'string') return fallback;
     const trimmed = raw.trim();
@@ -368,6 +381,10 @@
         nightMode: VALID_NIGHT_MODES.has(parsed.nightMode) ? parsed.nightMode : DEFAULT_SETTINGS.nightMode,
         nightStart: parseTimeSetting(parsed.nightStart, DEFAULT_SETTINGS.nightStart),
         nightEnd: parseTimeSetting(parsed.nightEnd, DEFAULT_SETTINGS.nightEnd),
+        showSeconds: typeof parsed.showSeconds === 'boolean' ? parsed.showSeconds : DEFAULT_SETTINGS.showSeconds,
+        autoStandby: typeof parsed.autoStandby === 'boolean' ? parsed.autoStandby : DEFAULT_SETTINGS.autoStandby,
+        autoStandbyStart: parseTimeSetting(parsed.autoStandbyStart, DEFAULT_SETTINGS.autoStandbyStart),
+        autoStandbyEnd: parseTimeSetting(parsed.autoStandbyEnd, DEFAULT_SETTINGS.autoStandbyEnd),
         demoMode: typeof parsed.demoMode === 'boolean' ? parsed.demoMode : DEFAULT_SETTINGS.demoMode,
         demoView: VALID_DEMO_VIEWS.has(parsed.demoView) ? parsed.demoView : DEFAULT_SETTINGS.demoView,
         corsProxy: typeof parsed.corsProxy === 'string' ? normalizeHttpBaseUrl(parsed.corsProxy) : '',
@@ -1457,12 +1474,13 @@
     container.replaceChildren(...cards);
   }
 
-  function renderCurrentState() {
+  function renderCurrentState({ forceRotationReset = false } = {}) {
     const nextMode = activeFlights.length > 0 ? 'active' : 'quiet';
     const modeChanged = lastViewMode !== null && lastViewMode !== nextMode;
 
     if (nextMode === 'active') {
       const current = activeFlights.find((f) => f.hex === selectedHex) || activeFlights[0];
+      const selectedChanged = lastRenderedHex !== current.hex;
       selectedHex = current.hex;
 
       runWithViewTransition(modeChanged, () => {
@@ -1474,7 +1492,7 @@
       lastViewMode = 'active';
       lastRenderedHex = current.hex;
       recordLastFlight(current);
-      syncRotationTimer();
+      syncRotationTimer(forceRotationReset || modeChanged || selectedChanged);
     } else {
       stopRotationTimer();
       runWithViewTransition(modeChanged, () => {
@@ -1486,6 +1504,42 @@
       lastRenderedHex = null;
     }
     syncClockTimer();
+  }
+
+  function formatStaleAge(ageSec) {
+    if (ageSec < 60) return `VOR ${ageSec}S`;
+    if (ageSec < 3600) return `VOR ${Math.floor(ageSec / 60)} MIN`;
+    return `VOR ${Math.floor(ageSec / 3600)} STD`;
+  }
+
+  function updateStaleDataBadge(now = Date.now()) {
+    const isLiveActive = !settings.demoMode && !dom.viewActive.hidden && lastSuccessTimestamp > 0;
+    const ageMs = isLiveActive ? Math.max(0, now - lastSuccessTimestamp) : 0;
+    const isStale = isLiveActive && (Boolean(apiErrorNote) || ageMs >= STALE_DATA_THRESHOLD_MS);
+
+    if (dom.staleAgeBadge) {
+      if (isStale) {
+        const label = formatStaleAge(Math.floor(ageMs / 1000));
+        if (dom.staleAgeBadge.textContent !== label) {
+          dom.staleAgeBadge.textContent = label;
+        }
+        dom.staleAgeBadge.hidden = false;
+      } else {
+        dom.staleAgeBadge.hidden = true;
+      }
+    }
+    if (dom.liveDot) {
+      const staleVal = isStale ? 'true' : 'false';
+      if (dom.liveDot.dataset.stale !== staleVal) {
+        dom.liveDot.dataset.stale = staleVal;
+      }
+    }
+    if (dom.liveSourceTag) {
+      const staleVal = isStale ? 'true' : 'false';
+      if (dom.liveSourceTag.dataset.stale !== staleVal) {
+        dom.liveSourceTag.dataset.stale = staleVal;
+      }
+    }
   }
 
   function renderActiveFlight(flight, updatePills = true) {
@@ -1537,7 +1591,10 @@
 
     // Aircraft Photo / Silhouette Fallback
     const silKind = silhouetteKindForType(flight.icaoType, flight.category);
-    dom.silhouettePath.setAttribute('d', SILHOUETTE_PATHS[silKind] || SILHOUETTE_PATHS.jet);
+    if (dom.silhouettePath.dataset.kind !== silKind) {
+      dom.silhouettePath.dataset.kind = silKind;
+      dom.silhouettePath.setAttribute('d', SILHOUETTE_PATHS[silKind] || SILHOUETTE_PATHS.jet);
+    }
     dom.fallbackTypeTag.textContent = flight.icaoType || 'SILHOUETTE';
 
     const photoSrc = sanitizeHttpsUrl(flight.photo?.src);
@@ -1629,6 +1686,7 @@
       : `RADIUS ${radiusDisplay}${settings.hideCruise ? ' · < 5KM HÖHE' : ''}`;
 
     dom.demoToQuietBtn.hidden = !settings.demoMode;
+    updateStaleDataBadge();
 
     if (updatePills) {
       renderRotationPills();
@@ -1637,31 +1695,60 @@
 
   function renderRotationPills() {
     if (activeFlights.length <= 1) {
-      dom.rotationPills.replaceChildren();
+      if (dom.rotationPills.children.length > 0) {
+        dom.rotationPills.replaceChildren();
+      }
       dom.rotationPills.hidden = true;
       dom.singleFlightMeta.hidden = false;
-      dom.singleFlightMeta.textContent = activeFlights.length === 1
-        ? '1 FLUGZEUG IM RADIUS'
-        : '';
+      const singleLabel = activeFlights.length === 1 ? '1 FLUGZEUG IM RADIUS' : '';
+      if (dom.singleFlightMeta.textContent !== singleLabel) {
+        dom.singleFlightMeta.textContent = singleLabel;
+      }
       return;
     }
 
     dom.rotationPills.hidden = false;
     dom.singleFlightMeta.hidden = true;
 
-    const buttons = activeFlights.map((f, index) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'flight-pill' + (f.hex === selectedHex ? ' is-active' : '');
+    const existing = dom.rotationPills.children;
+    const canReuse =
+      existing.length === activeFlights.length &&
+      activeFlights.every((f, idx) => existing[idx]?.dataset?.hex === f.hex);
+
+    const updatePill = (btn, f, index) => {
+      const isActive = f.hex === selectedHex;
+      btn.classList.toggle('is-active', isActive);
       const labelCode = formatFlightCode(f.meta?.callsignIata) || f.callsign || f.hex.toUpperCase();
       const distStr = settings.units === 'aviation'
         ? `${fmtDec1.format(f.distanceKm / 1.852)} nm`
         : `${fmtDec1.format(f.distanceKm)} km`;
-      btn.textContent = `${index + 1}/${activeFlights.length} ${labelCode} · ${distStr}`;
-      btn.setAttribute('aria-pressed', f.hex === selectedHex ? 'true' : 'false');
+      const nextText = `${index + 1}/${activeFlights.length} ${labelCode} · ${distStr}`;
+      if (btn.textContent !== nextText) {
+        btn.textContent = nextText;
+      }
+      const pressedVal = isActive ? 'true' : 'false';
+      if (btn.getAttribute('aria-pressed') !== pressedVal) {
+        btn.setAttribute('aria-pressed', pressedVal);
+      }
+    };
+
+    if (canReuse) {
+      activeFlights.forEach((f, index) => updatePill(existing[index], f, index));
+      return;
+    }
+
+    const buttons = activeFlights.map((f, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'flight-pill';
+      btn.dataset.hex = f.hex;
+      updatePill(btn, f, index);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        selectFlightByIndex(index);
+        const targetIdx = activeFlights.findIndex((item) => item.hex === btn.dataset.hex);
+        if (targetIdx !== -1) {
+          selectFlightByIndex(targetIdx);
+        }
       });
       return btn;
     });
@@ -1696,9 +1783,14 @@
     updateTheme(now);
 
     const hm = fmtTimeHM.format(now);
-    const sec = String(now.getSeconds()).padStart(2, '0');
     if (dom.clockHm.textContent !== hm) dom.clockHm.textContent = hm;
-    if (dom.clockSec.textContent !== `:${sec}`) dom.clockSec.textContent = `:${sec}`;
+    if (dom.clockSec) {
+      dom.clockSec.hidden = !settings.showSeconds;
+      if (settings.showSeconds) {
+        const sec = String(now.getSeconds()).padStart(2, '0');
+        if (dom.clockSec.textContent !== `:${sec}`) dom.clockSec.textContent = `:${sec}`;
+      }
+    }
 
     const dateStr = fmtDateLong.format(now);
     if (dom.quietDate.textContent !== dateStr) dom.quietDate.textContent = dateStr;
@@ -1759,7 +1851,7 @@
     if (activeFlights.length === 0) return;
     const safeIdx = ((idx % activeFlights.length) + activeFlights.length) % activeFlights.length;
     selectedHex = activeFlights[safeIdx].hex;
-    renderCurrentState();
+    renderCurrentState({ forceRotationReset: true });
     hydrateFlights(getHydrationTargets(activeFlights), getEnrichSignal());
   }
 
@@ -1778,10 +1870,16 @@
     }
   }
 
-  function syncRotationTimer() {
-    stopRotationTimer();
-    if (activeFlights.length <= 1) return;
+  function syncRotationTimer(forceRestart = false) {
+    if (activeFlights.length <= 1) {
+      stopRotationTimer();
+      return;
+    }
+    if (rotationTimerId !== null && !forceRestart) {
+      return;
+    }
 
+    stopRotationTimer();
     restartRotationProgress();
     rotationTimerId = setInterval(() => {
       if (settings.demoMode && settings.demoView === 'cycle') return;
@@ -1891,7 +1989,14 @@
     themeTimerId = setTimeout(() => {
       themeTimerId = null;
       if (!canRunBackgroundLoops()) return;
-      updateTheme();
+      const tickNow = new Date();
+      updateTheme(tickNow);
+      if (checkAutoStandby(tickNow)) return;
+      if (!dom.viewQuiet.hidden) {
+        renderClock();
+      } else {
+        updateStaleDataBadge(tickNow.getTime());
+      }
       syncClockTimer();
     }, msToNextMin);
   }
@@ -1901,21 +2006,29 @@
       stopClockTimers();
       return;
     }
-    if (!dom.viewQuiet.hidden) {
+    if (!dom.viewQuiet.hidden && settings.showSeconds) {
       if (themeTimerId !== null) {
         clearTimeout(themeTimerId);
         themeTimerId = null;
       }
       renderClock();
       if (clockTimerId === null) {
-        clockTimerId = setInterval(renderClock, 1000);
+        clockTimerId = setInterval(() => {
+          renderClock();
+          checkAutoStandby();
+        }, 1000);
       }
     } else {
       if (clockTimerId !== null) {
         clearInterval(clockTimerId);
         clockTimerId = null;
       }
-      updateTheme();
+      if (!dom.viewQuiet.hidden) {
+        renderClock();
+      } else {
+        updateTheme();
+        updateStaleDataBadge();
+      }
       scheduleNextThemeTick();
     }
   }
@@ -1960,7 +2073,24 @@
     dom.powerTriggerBtn?.classList.remove('is-holding');
   }
 
-  function enterStandby() {
+  function checkAutoStandby(now = new Date(), ignoreDialogs = false) {
+    if (!settings.autoStandby) {
+      suppressAutoStandbyForWindow = false;
+      return false;
+    }
+    const inWindow = isTimeInNightWindow(now, settings.autoStandbyStart, settings.autoStandbyEnd);
+    if (!inWindow) {
+      suppressAutoStandbyForWindow = false;
+      return false;
+    }
+    if (isStandby || suppressAutoStandbyForWindow || (!ignoreDialogs && (dom.setupDialog?.open || dom.powerDialog?.open))) {
+      return false;
+    }
+    enterStandby('schedule');
+    return true;
+  }
+
+  function enterStandby(reason = 'manual') {
     if (isStandby) return;
     isStandby = true;
     clearPowerHoldTimer();
@@ -1984,6 +2114,7 @@
     if (dom.secretTapZone) dom.secretTapZone.hidden = true;
     if (dom.cornerControls) dom.cornerControls.hidden = true;
     if (dom.standbyOverlay) {
+      dom.standbyOverlay.dataset.reason = reason;
       dom.standbyOverlay.hidden = false;
       dom.standbyOverlay.focus?.();
     }
@@ -1992,9 +2123,15 @@
   function exitStandby() {
     if (!isStandby) return;
     isStandby = false;
+    if (settings.autoStandby && isTimeInNightWindow(new Date(), settings.autoStandbyStart, settings.autoStandbyEnd)) {
+      suppressAutoStandbyForWindow = true;
+    }
     resetStandbyTapFeedback();
 
-    if (dom.standbyOverlay) dom.standbyOverlay.hidden = true;
+    if (dom.standbyOverlay) {
+      delete dom.standbyOverlay.dataset.reason;
+      dom.standbyOverlay.hidden = true;
+    }
     delete document.documentElement.dataset.standby;
 
     if (dom.stage) dom.stage.hidden = false;
@@ -2028,6 +2165,13 @@
 
     dom.optNightStart.value = settings.nightStart;
     dom.optNightEnd.value = settings.nightEnd;
+    if (dom.optShowSeconds) dom.optShowSeconds.checked = Boolean(settings.showSeconds);
+    if (dom.optAutoStandby) dom.optAutoStandby.checked = Boolean(settings.autoStandby);
+    if (dom.optAutoStandbyStart) dom.optAutoStandbyStart.value = settings.autoStandbyStart;
+    if (dom.optAutoStandbyEnd) dom.optAutoStandbyEnd.value = settings.autoStandbyEnd;
+    if (dom.autoStandbyTimeGroup) {
+      dom.autoStandbyTimeGroup.style.opacity = settings.autoStandby ? '1' : '0.5';
+    }
 
     dom.optDemoMode.checked = Boolean(settings.demoMode);
     const demoRadio = dom.setupForm.querySelector(`input[name="demoView"][value="${settings.demoView}"]`);
@@ -2235,6 +2379,14 @@
       dom.demoStateGroup.style.opacity = dom.optDemoMode.checked ? '1' : '0.5';
     });
 
+    if (dom.optAutoStandby) {
+      dom.optAutoStandby.addEventListener('change', () => {
+        if (dom.autoStandbyTimeGroup) {
+          dom.autoStandbyTimeGroup.style.opacity = dom.optAutoStandby.checked ? '1' : '0.5';
+        }
+      });
+    }
+
     dom.useGpsBtn.addEventListener('click', () => {
       if (!('geolocation' in navigator)) {
         dom.gpsStatusMsg.textContent = 'GPS nicht verfügbar.';
@@ -2285,6 +2437,10 @@
         nightMode: nightChecked ? nightChecked.value : 'auto',
         nightStart: dom.optNightStart.value || '22:30',
         nightEnd: dom.optNightEnd.value || '06:30',
+        showSeconds: dom.optShowSeconds ? dom.optShowSeconds.checked : false,
+        autoStandby: dom.optAutoStandby ? dom.optAutoStandby.checked : false,
+        autoStandbyStart: dom.optAutoStandbyStart?.value || '00:30',
+        autoStandbyEnd: dom.optAutoStandbyEnd?.value || '06:30',
         demoMode: dom.optDemoMode.checked,
         demoView: demoChecked ? demoChecked.value : 'active',
         corsProxy: normalizeHttpBaseUrl(dom.optCorsProxy.value),
@@ -2292,8 +2448,16 @@
       };
 
       const prevDemo = settings.demoMode;
+      const autoStandbyChanged =
+        settings.autoStandby !== nextSettings.autoStandby ||
+        settings.autoStandbyStart !== nextSettings.autoStandbyStart ||
+        settings.autoStandbyEnd !== nextSettings.autoStandbyEnd;
       saveSettings(nextSettings);
+      if (autoStandbyChanged) {
+        suppressAutoStandbyForWindow = false;
+      }
       updateTheme();
+      syncClockTimer();
       demoCycleStep = 0;
       syncDemoCycleTimer();
 
@@ -2307,8 +2471,10 @@
         }
       }
 
-      consecutivePollErrors = 0;
-      runPollCycle();
+      if (!checkAutoStandby(new Date(), true)) {
+        consecutivePollErrors = 0;
+        runPollCycle();
+      }
     });
   }
 
@@ -2372,8 +2538,9 @@
       }
       if (document.visibilityState === 'visible') {
         if (isStandby) return;
-        acquireWakeLock();
         updateTheme();
+        if (checkAutoStandby()) return;
+        acquireWakeLock();
         syncClockTimer();
         syncDemoCycleTimer();
         syncRotationTimer();
@@ -2468,8 +2635,10 @@
     bindPowerEvents();
     bindStageEvents();
     registerServiceWorker();
-    acquireWakeLock();
-    startRuntimeTimers();
+    if (!checkAutoStandby()) {
+      acquireWakeLock();
+      startRuntimeTimers();
+    }
   }
 
   start();

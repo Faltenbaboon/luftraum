@@ -108,8 +108,9 @@
         <div class="col-left">
           <header class="flight-status-row">
             <div class="status-left">
-              <span class="live-dot" aria-hidden="true"></span>
+              <span id="live-dot" class="live-dot" aria-hidden="true"></span>
               <span id="live-source-tag" class="live-source-tag">LIVE</span>
+              <span id="stale-age-badge" class="stale-age-badge" hidden></span>
               <span class="status-sep" aria-hidden="true">/</span>
               <span id="phase-badge" class="phase-badge">CLIMB</span>
               <span id="phase-label-de" class="phase-sub">STEIGFLUG</span>
@@ -305,7 +306,7 @@
       <div class="quiet-center">
         <div class="clock-block">
           <time id="quiet-clock" class="quiet-clock">
-            <span id="clock-hm">12:00</span><span id="clock-sec" class="quiet-seconds">:00</span>
+            <span id="clock-hm">12:00</span><span id="clock-sec" class="quiet-seconds" hidden>:00</span>
           </time>
           <p id="quiet-date" class="quiet-date">Montag, 14. Dezember 2026</p>
         </div>
@@ -430,9 +431,9 @@
           </div>
         </fieldset>
 
-        <!-- Nachtmodus -->
+        <!-- Nachtmodus & Display -->
         <fieldset class="setup-group">
-          <legend>Nachtmodus</legend>
+          <legend>Nachtmodus &amp; Display</legend>
           <div class="field-row">
             <span class="field-caption">Darstellung</span>
             <div class="segmented-control" role="radiogroup" aria-label="Nachtmodus">
@@ -458,6 +459,30 @@
             <div class="field-row">
               <label for="opt-night-end">Nacht bis</label>
               <input id="opt-night-end" type="time" required>
+            </div>
+          </div>
+          <label class="switch-row">
+            <span class="switch-text">
+              <strong>Sekunden (:SS) anzeigen</strong>
+              <small>Im Quiet Sky (aus spart Akku &amp; GPU-Takt)</small>
+            </span>
+            <input id="opt-show-seconds" type="checkbox" switch>
+          </label>
+          <label class="switch-row">
+            <span class="switch-text">
+              <strong>Auto-Standby (IPS-Schutz)</strong>
+              <small>Schaltet Anzeige &amp; Abfragen im Zeitfenster aus</small>
+            </span>
+            <input id="opt-auto-standby" type="checkbox" switch>
+          </label>
+          <div class="field-split" id="auto-standby-time-group">
+            <div class="field-row">
+              <label for="opt-auto-standby-start">Standby ab</label>
+              <input id="opt-auto-standby-start" type="time" required>
+            </div>
+            <div class="field-row">
+              <label for="opt-auto-standby-end">Standby bis</label>
+              <input id="opt-auto-standby-end" type="time" required>
             </div>
           </div>
         </fieldset>

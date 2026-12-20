@@ -376,6 +376,10 @@ test('E2E: mid-flight 502 outage preserves #view-active with OFFLINE / RETRY sta
   assert.equal(harness.getElementById('view-active').hidden, false);
   assert.equal(harness.getElementById('view-quiet').hidden, true);
   assert.equal(harness.getElementById('radar-status-text').textContent, 'OFFLINE / RETRY');
+  assert.equal(harness.getElementById('stale-age-badge').hidden, false);
+  assert.match(harness.getElementById('stale-age-badge').textContent, /^VOR /);
+  assert.equal(harness.getElementById('live-dot').dataset.stale, 'true');
+  assert.equal(harness.getElementById('live-source-tag').dataset.stale, 'true');
   assert.equal(harness.runtimeErrors.length, 0);
 });
 
@@ -774,7 +778,8 @@ test('E2E: fullscreen PWA manifest, Quiet Sky wake badge, standby soft-off/wake-
   assert.equal(harness.getElementById('wake-badge-quiet').textContent, 'DISPLAY WACH');
   assert.equal(harness.getElementById('wake-badge-quiet').hidden, true);
   assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1, 'Quiet Sky daytime should poll every 25s');
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0, 'seconds default off: no 1s clock interval in Quiet Sky');
+  assert.equal(harness.getElementById('clock-sec').hidden, true);
   assert.equal(harness.fetchLog.filter((f) => f.url.startsWith(workerSrv.url)).length, 2);
 
   // 3a. Finger move > 15px during hold cancels long-press cleanly
@@ -996,7 +1001,8 @@ test('E2E: visibilitychange hidden pauses timers/aborts fetches; visible resumes
   await harness.flushAsync();
   assert.equal(pollCount, 1);
   assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1);
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0);
+  assert.equal(harness.getElementById('clock-sec').hidden, true);
 
   // Start an in-flight radar poll, then hide document: timers cleared & in-flight fetch aborted
   blockPoll = true;
@@ -1023,7 +1029,7 @@ test('E2E: visibilitychange hidden pauses timers/aborts fetches; visible resumes
   await harness.flushAsync();
   assert.equal(pollCount, 3);
   assert.equal(harness.timeouts.filter((t) => !t.cleared && !t.fired && t.delay === 25000).length, 1);
-  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 0);
   assert.equal(harness.runtimeErrors.length, 0);
 });
 
@@ -1348,5 +1354,174 @@ test('E2E: TtlCache debounces localStorage writes (flushes on pagehide) and reco
   // pagehide flushes debounced cache immediately in a single write
   harness.window.dispatchEvent({ type: 'pagehide' });
   assert.equal(writes.filter((k) => k === 'luftraum_cache_v1').length, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: 12s poll preserves rotation timer and reuses pill DOM nodes; click resets rotation cleanly', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let latDelta = 0.001;
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day', radiusKm: 20 })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({
+        ac: [
+          { hex: '4408df', flight: 'AUA451', r: 'OE-LBZ', t: 'A320', alt_baro: 5000, lat: 48.2077 + latDelta, lon: 16.3937 },
+          { hex: '896210', flight: 'UAE127', r: 'A6-EGO', t: 'B77W', alt_baro: 3000, lat: 48.2077 + 0.02, lon: 16.3937 }
+        ]
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  const rotIntervals1 = harness.intervals.filter((i) => !i.cleared && i.delay === 10000);
+  assert.equal(rotIntervals1.length, 1);
+  const pillsContainer = harness.getElementById('rotation-pills');
+  assert.equal(pillsContainer.children.length, 2);
+  const firstPillNode = pillsContainer.children[0];
+  const secondPillNode = pillsContainer.children[1];
+  const firstLabelBefore = firstPillNode.textContent;
+
+  // Poll #2: same 2 flights, slightly moved -> rotation interval and pill nodes MUST be reused in place
+  latDelta = 0.006;
+  await harness.triggerTimeout(12000);
+  const rotIntervals2 = harness.intervals.filter((i) => !i.cleared && i.delay === 10000);
+  assert.equal(rotIntervals2.length, 1);
+  assert.equal(rotIntervals2[0], rotIntervals1[0], 'rotation interval must not reset on background poll');
+  assert.equal(pillsContainer.children[0], firstPillNode, 'pill 0 DOM node must be reused');
+  assert.equal(pillsContainer.children[1], secondPillNode, 'pill 1 DOM node must be reused');
+  assert.notEqual(firstPillNode.textContent, firstLabelBefore, 'pill label should update distance in place');
+
+  // Manual click on second pill MUST advance selection and restart rotation interval
+  secondPillNode.dispatchEvent({ type: 'click' });
+  const rotIntervals3 = harness.intervals.filter((i) => !i.cleared && i.delay === 10000);
+  assert.equal(rotIntervals3.length, 1);
+  assert.notEqual(rotIntervals3[0], rotIntervals1[0], 'manual selection should restart rotation interval');
+  assert.equal(harness.getElementById('tel-flight').textContent, 'UAE127');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: showSeconds enables 1s clock in Quiet Sky and CSS flip keyframes stay filter-free', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode, css] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text()),
+    fetch(`${pageOrigin}/styles.css`).then((r) => r.text())
+  ]);
+
+  const topFlipBlock = css.match(/@keyframes flapTopDown\s*\{[\s\S]*?\n\}/)?.[0] || '';
+  const botFlipBlock = css.match(/@keyframes flapBottomDown\s*\{[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(topFlipBlock && botFlipBlock, 'flip keyframes should exist');
+  assert.doesNotMatch(topFlipBlock, /filter\s*:/);
+  assert.doesNotMatch(botFlipBlock, /filter\s*:/);
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({
+        locationName: 'Testort',
+        radiusKm: 15,
+        units: 'aviation',
+        nightMode: 'day',
+        showSeconds: true
+      })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({ ac: [], msg: 'ok', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('airspace-label-quiet').textContent, 'TESTORT');
+  assert.match(harness.getElementById('quiet-filter-note').textContent, /nm/i);
+  assert.equal(harness.getElementById('clock-sec').hidden, false);
+  assert.equal(harness.intervals.filter((i) => !i.cleared && i.delay === 1000).length, 1);
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: scheduled auto-standby activates inside window and manual wake suppresses re-entry', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  const now = new Date();
+  const fmt = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const start = fmt(new Date(now.getTime() - 15 * 60 * 1000));
+  const end = fmt(new Date(now.getTime() + 15 * 60 * 1000));
+
+  let pollCount = 0;
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({
+        nightMode: 'day',
+        autoStandby: true,
+        autoStandbyStart: start,
+        autoStandbyEnd: end
+      })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      pollCount += 1;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({ ac: [], msg: 'ok', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('standby-overlay').hidden, false);
+  assert.equal(harness.getElementById('standby-overlay').dataset.reason, 'schedule');
+  assert.equal(pollCount, 0, 'scheduled auto-standby should skip polling on boot');
+
+  // Manual wake during active window should suppress immediate re-entry
+  harness.getElementById('standby-wake-btn').dispatchEvent({ type: 'click' });
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('standby-overlay').hidden, true);
+  assert.equal(pollCount, 1);
+
+  // Returning visibility during the same window must keep user's manual override
+  harness.document.visibilityState = 'hidden';
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+  harness.document.visibilityState = 'visible';
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+  await harness.flushAsync();
+  assert.equal(harness.getElementById('standby-overlay').hidden, true);
   assert.equal(harness.runtimeErrors.length, 0);
 });
