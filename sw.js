@@ -1,4 +1,4 @@
-const CACHE_NAME = 'luftraum-shell-v15';
+const CACHE_NAME = 'luftraum-shell-v16';
 const SHELL_ASSETS = [
   './',
   './index.html',

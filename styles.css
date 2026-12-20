@@ -383,6 +383,46 @@ input {
   font-weight: 500;
 }
 
+.status-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  flex-shrink: 0;
+}
+
+.status-badge {
+  font-family: var(--font-mono);
+  font-size: clamp(0.54rem, min(0.84vw, 1.72dvh), 0.64rem);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 2px;
+  line-height: 1.25;
+}
+
+.status-badge--emg {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.status-badge--mil {
+  background-color: var(--text);
+  color: var(--bg);
+}
+
+.status-badge--int {
+  border: 1px solid var(--text-muted);
+  color: var(--text);
+}
+
+.status-badge--privacy {
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
 .badge-with-icon {
   display: inline-flex;
   align-items: center;
@@ -656,6 +696,17 @@ input {
   stroke-width: 1.65;
 }
 
+.path-arc--flown {
+  stroke: var(--text);
+  stroke-width: 1.9;
+}
+
+.path-arc--remain {
+  stroke: var(--border);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+}
+
 .path-node {
   fill: var(--text);
 }
@@ -670,10 +721,18 @@ input {
 
 .route-arrow-label {
   font-family: var(--font-mono);
-  font-size: clamp(0.6rem, min(0.98vw, 2dvh), 0.74rem);
-  letter-spacing: 0.13em;
+  font-size: clamp(0.58rem, min(0.92vw, 1.9dvh), 0.72rem);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.09em;
   color: var(--text-faint);
   text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.route-arrow-label[data-rich="true"] {
+  color: var(--text-muted);
+  font-weight: 600;
+  letter-spacing: 0.06em;
 }
 
 .route-unknown-block {
@@ -826,6 +885,11 @@ input {
   border-block-end: 1px solid var(--border);
 }
 
+.tel-cell.is-alert {
+  background-color: var(--bg-subtle);
+  background-color: color-mix(in srgb, var(--accent) 9%, var(--bg-card));
+}
+
 .tel-label {
   font-family: var(--font-mono);
   font-size: clamp(0.58rem, min(0.95vw, 1.95dvh), 0.72rem);
@@ -836,6 +900,32 @@ input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tel-label--split {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tel-label-text {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tel-category {
+  font-family: var(--font-mono);
+  font-size: clamp(0.5rem, min(0.76vw, 1.55dvh), 0.6rem);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .tel-value-group {
@@ -859,6 +949,10 @@ input {
   text-overflow: ellipsis;
 }
 
+.tel-primary.is-alert {
+  color: var(--accent-text);
+}
+
 .tel-secondary {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -868,14 +962,6 @@ input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.tel-secondary.is-climb {
-  color: var(--accent-text);
-}
-
-.tel-secondary.is-descent {
-  color: var(--text);
 }
 
 /* Bottom Status Footer (Rotation & Tap Switching) */

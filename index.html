@@ -114,6 +114,7 @@
               <span class="status-sep" aria-hidden="true">/</span>
               <span id="phase-badge" class="phase-badge">CLIMB</span>
               <span id="phase-label-de" class="phase-sub">STEIGFLUG</span>
+              <span id="status-badges" class="status-badges" hidden></span>
             </div>
             <div class="status-right">
               <span class="badge-with-icon airspace-badge">
@@ -137,7 +138,8 @@
               <div class="flight-path-viz" aria-hidden="true">
                 <svg class="path-svg" viewBox="0 0 420 68" preserveAspectRatio="xMidYMid meet">
                   <line x1="14" y1="50" x2="406" y2="50" class="path-baseline"></line>
-                  <path id="path-arc" d="M 14 50 Q 210 6 406 50" class="path-arc"></path>
+                  <path id="path-arc-flown" d="M 14 50 Q 210 6 406 50" class="path-arc path-arc--flown"></path>
+                  <path id="path-arc-remain" d="" class="path-arc path-arc--remain" hidden></path>
                   <circle cx="14" cy="50" r="3.6" class="path-node"></circle>
                   <circle cx="406" cy="50" r="3.6" class="path-node"></circle>
                   <g id="path-plane-marker" transform="translate(210, 28)">
@@ -206,18 +208,21 @@
             </div>
 
             <div class="tel-cell">
-              <dt class="tel-label">FLUGZEUG / REG</dt>
+              <dt class="tel-label tel-label--split">
+                <span class="tel-label-text">FLUGZEUG / REG</span>
+                <span id="tel-category" class="tel-category" hidden></span>
+              </dt>
               <dd class="tel-value-group">
-                <strong id="tel-type" class="tel-primary">A320</strong>
+                <strong id="tel-type" class="tel-primary">A320-214</strong>
                 <span id="tel-reg" class="tel-secondary">OE-LBZ</span>
               </dd>
             </div>
 
             <div class="tel-cell">
-              <dt class="tel-label">HÖHE / V-RATE</dt>
+              <dt id="tel-alt-label" class="tel-label">HÖHE</dt>
               <dd class="tel-value-group">
                 <strong id="tel-alt" class="tel-primary">1.840 m</strong>
-                <span id="tel-vrate" class="tel-secondary">▲ +11,4 m/s</span>
+                <span id="tel-target-alt" class="tel-secondary" hidden></span>
               </dd>
             </div>
 
@@ -225,7 +230,7 @@
               <dt class="tel-label">GESCHWINDIGKEIT</dt>
               <dd class="tel-value-group">
                 <strong id="tel-speed" class="tel-primary">518 km/h</strong>
-                <span id="tel-track" class="tel-secondary">HDG 294°</span>
+                <span id="tel-track" class="tel-secondary">TRK 294°</span>
               </dd>
             </div>
 
@@ -237,7 +242,7 @@
               </dd>
             </div>
 
-            <div class="tel-cell">
+            <div id="tel-squawk-cell" class="tel-cell">
               <dt class="tel-label">SQUAWK / ICAO-HEX</dt>
               <dd class="tel-value-group">
                 <strong id="tel-squawk" class="tel-primary">1000</strong>

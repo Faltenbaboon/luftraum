@@ -277,6 +277,7 @@
     staleAgeBadge: document.getElementById('stale-age-badge'),
     phaseBadge: document.getElementById('phase-badge'),
     phaseLabelDe: document.getElementById('phase-label-de'),
+    statusBadges: document.getElementById('status-badges'),
     airspaceLabelActive: document.getElementById('airspace-label-active'),
     routeKnownBlock: document.getElementById('route-known-block'),
     routeUnknownBlock: document.getElementById('route-unknown-block'),
@@ -285,6 +286,8 @@
     destIata: document.getElementById('dest-iata'),
     destCity: document.getElementById('dest-city'),
     routeArrowLabel: document.getElementById('route-arrow-label'),
+    pathArcFlown: document.getElementById('path-arc-flown'),
+    pathArcRemain: document.getElementById('path-arc-remain'),
     pathPlaneMarker: document.getElementById('path-plane-marker'),
     unknownHeadline: document.getElementById('unknown-headline'),
     unknownSub: document.getElementById('unknown-sub'),
@@ -298,14 +301,17 @@
 
     telFlight: document.getElementById('tel-flight'),
     telAirline: document.getElementById('tel-airline'),
+    telCategory: document.getElementById('tel-category'),
     telType: document.getElementById('tel-type'),
     telReg: document.getElementById('tel-reg'),
+    telAltLabel: document.getElementById('tel-alt-label'),
     telAlt: document.getElementById('tel-alt'),
-    telVrate: document.getElementById('tel-vrate'),
+    telTargetAlt: document.getElementById('tel-target-alt'),
     telSpeed: document.getElementById('tel-speed'),
     telTrack: document.getElementById('tel-track'),
     telDist: document.getElementById('tel-dist'),
     telBearing: document.getElementById('tel-bearing'),
+    telSquawkCell: document.getElementById('tel-squawk-cell'),
     telSquawk: document.getElementById('tel-squawk'),
     telHex: document.getElementById('tel-hex'),
 
@@ -558,12 +564,184 @@
     return m ? `${m[1]} ${m[2]}` : clean;
   }
 
+  const CATEGORY_LABELS = {
+    A1: 'LIGHT',
+    A2: 'SMALL',
+    A3: 'LARGE',
+    A4: 'VORTEX',
+    A5: 'HEAVY',
+    A6: 'FAST JET',
+    A7: 'HELI',
+    B1: 'GLIDER',
+    B2: 'BALLOON',
+    B4: 'SKYDIVER',
+    B6: 'DRONE'
+  };
+
+  const MANUFACTURER_PREFIX_RE = /^(?:airbus\s+helicopters|de\s+havilland\s+canada|mcdonnell\s+douglas|lockheed\s+martin|mhi\s+rj|airbus|boeing|embraer|bombardier|lockheed|gulfstream|dassault|pilatus|cessna|beechcraft|piper|diamond|cirrus|sikorsky|eurocopter|leonardo|agustawestland|bell|robinson|saab|fokker|antonov|ilyushin|comac|sukhoi|mitsubishi)\s+/i;
+
   function silhouetteKindForType(typeCode, category) {
     const t = String(typeCode || '').toUpperCase();
     if (category === 'A7' || /^(EC|H1|B06|B4|AS3|R22|R44|R66|S76|AW1)/.test(t)) return 'heli';
     if (/^(B74|B77|B78|A33|A34|A35|A38|MD11|IL96)/.test(t)) return 'widebody';
     if (/^(DH8|AT4|AT7|E17|E19|E75|CRJ|SF3|D328|PC12)/.test(t)) return 'regional';
     return 'jet';
+  }
+
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function formatCompactModel(typeDesc, icaoType, manufacturer = '') {
+    const rawIcao = String(icaoType || '').trim();
+    const rawDesc = String(typeDesc || '').trim().replace(/\s+/g, ' ');
+    if (!rawDesc) return rawIcao;
+
+    let cleaned = rawDesc;
+    const rawMfr = String(manufacturer || '').trim();
+    if (rawMfr && rawMfr.toUpperCase() !== 'ATR') {
+      const mfrRe = new RegExp(`^${escapeRegExp(rawMfr)}\\s+`, 'i');
+      cleaned = cleaned.replace(mfrRe, '');
+    }
+    cleaned = cleaned.replace(MANUFACTURER_PREFIX_RE, '').trim();
+
+    if (cleaned.length >= 2 && cleaned.length <= 12 && /\d/.test(cleaned)) {
+      return cleaned;
+    }
+    const tokenMatch = cleaned.match(/^([A-Z0-9]+(?:-[A-Z0-9]+)+)\b/i);
+    if (tokenMatch && tokenMatch[1].length <= 12 && /\d/.test(tokenMatch[1])) {
+      return tokenMatch[1];
+    }
+    return rawIcao || rawDesc;
+  }
+
+  function getEmergencyInfo(emergencyRaw, squawkRaw) {
+    const emg = String(emergencyRaw || '').trim().toLowerCase();
+    const sq = String(squawkRaw || '').trim();
+
+    if (sq === '7700' || emg === 'general') {
+      return { label: sq === '7700' ? '7700 NOTFALL' : 'NOTFALL', shortLabel: 'NOTFALL' };
+    }
+    if (sq === '7600' || emg === 'nordo') {
+      return { label: sq === '7600' ? '7600 FUNKAUSFALL' : 'FUNKAUSFALL', shortLabel: 'FUNKAUSFALL' };
+    }
+    if (sq === '7500' || emg === 'unlawful') {
+      return { label: sq === '7500' ? '7500 ALARM' : 'ALARM', shortLabel: 'ALARM' };
+    }
+    if (emg === 'lifeguard') {
+      return { label: 'RETTUNGSFLUG', shortLabel: 'MEDEVAC' };
+    }
+    if (emg === 'minfuel') {
+      return { label: 'MINFUEL', shortLabel: 'MINFUEL' };
+    }
+    if (emg === 'downed') {
+      return { label: 'NOTLAGE', shortLabel: 'NOTLAGE' };
+    }
+    return null;
+  }
+
+  function getStatusBadges(flight) {
+    const badges = [];
+    const emg = getEmergencyInfo(flight.emergency, flight.squawk);
+    if (emg) {
+      badges.push({ text: emg.label, kind: 'emg' });
+    }
+    const flags = Number.isInteger(flight.dbFlags) ? flight.dbFlags : 0;
+    if (flags & 1) badges.push({ text: 'MIL', kind: 'mil' });
+    if (flags & 2) badges.push({ text: 'INT', kind: 'int' });
+    if (flags & 4) badges.push({ text: 'PIA', kind: 'privacy' });
+    if (flags & 8) badges.push({ text: 'LADD', kind: 'privacy' });
+    return badges;
+  }
+
+  function computeRouteProgress(flight) {
+    const origin = flight.meta?.origin;
+    const dest = flight.meta?.destination;
+    if (
+      !Number.isFinite(origin?.lat) ||
+      !Number.isFinite(origin?.lon) ||
+      !Number.isFinite(dest?.lat) ||
+      !Number.isFinite(dest?.lon) ||
+      !Number.isFinite(flight.lat) ||
+      !Number.isFinite(flight.lon)
+    ) {
+      return null;
+    }
+
+    const totalKm = haversineDistanceKm(origin.lat, origin.lon, dest.lat, dest.lon);
+    if (!Number.isFinite(totalKm) || totalKm <= 5) {
+      return null;
+    }
+
+    const fromOriginKm = haversineDistanceKm(origin.lat, origin.lon, flight.lat, flight.lon);
+    const toDestKm = haversineDistanceKm(flight.lat, flight.lon, dest.lat, dest.lon);
+    const denom = fromOriginKm + toDestKm;
+    if (!Number.isFinite(denom) || denom <= 0.1) {
+      return null;
+    }
+
+    const ratio = clampNumber(fromOriginKm / denom, 0.04, 0.96, 0.5);
+    const markerT = clampNumber(ratio, 0.06, 0.94, 0.5);
+    const flownKm = Math.min(totalKm, Math.max(0, totalKm * ratio));
+    const remainKm = Math.max(0, totalKm - flownKm);
+
+    let etaTime = '';
+    if (Number.isFinite(flight.gsKt) && flight.gsKt >= 60 && remainKm > 5) {
+      const remMs = (remainKm / (flight.gsKt * 1.852)) * 3600000;
+      etaTime = fmtTimeHM.format(new Date(Date.now() + remMs));
+    }
+
+    return { totalKm, flownKm, remainKm, markerT, etaTime };
+  }
+
+  function splitQuadraticArc(t) {
+    const p0 = { x: 14, y: 50 };
+    const p1 = { x: 210, y: 6 };
+    const p2 = { x: 406, y: 50 };
+    const q0 = { x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t };
+    const q1 = { x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t };
+    const r = { x: q0.x + (q1.x - q0.x) * t, y: q0.y + (q1.y - q0.y) * t };
+    const dx = q1.x - q0.x;
+    const dy = q1.y - q0.y;
+    const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    return {
+      flownD: `M ${p0.x} ${p0.y} Q ${q0.x.toFixed(1)} ${q0.y.toFixed(1)} ${r.x.toFixed(1)} ${r.y.toFixed(1)}`,
+      remainD: `M ${r.x.toFixed(1)} ${r.y.toFixed(1)} Q ${q1.x.toFixed(1)} ${q1.y.toFixed(1)} ${p2.x} ${p2.y}`,
+      x: r.x,
+      y: r.y,
+      angleDeg
+    };
+  }
+
+  function resolveDisplayPhoto(flight) {
+    const psSrc = sanitizeHttpsUrl(flight.photo?.src);
+    if (psSrc && !failedThumbUrls.has(psSrc)) {
+      const creditText = flight.photo.photographer
+        ? `© ${flight.photo.photographer} · Planespotters`
+        : '';
+      return {
+        src: psSrc,
+        creditText,
+        link: sanitizeHttpsUrl(flight.photo.link) || 'https://www.planespotters.net/'
+      };
+    }
+
+    const fbSrc = sanitizeHttpsUrl(flight.meta?.photoUrl);
+    if (fbSrc && !failedThumbUrls.has(fbSrc)) {
+      let hostLabel = 'adsbdb';
+      try {
+        hostLabel = new URL(fbSrc).hostname.replace(/^www\./i, '') || 'adsbdb';
+      } catch (_err) {
+        // Keep default label
+      }
+      return {
+        src: fbSrc,
+        creditText: `© ${hostLabel} · adsbdb`,
+        link: fbSrc
+      };
+    }
+
+    return null;
   }
 
   // --------------------------------------------------------------------------
@@ -798,7 +976,9 @@
       ? {
           iata: fr.origin.iata_code || fr.origin.icao_code || '',
           icao: fr.origin.icao_code || '',
-          city: fr.origin.municipality || fr.origin.city || fr.origin.name || ''
+          city: fr.origin.municipality || fr.origin.city || fr.origin.name || '',
+          lat: Number.isFinite(fr.origin.latitude) ? fr.origin.latitude : null,
+          lon: Number.isFinite(fr.origin.longitude) ? fr.origin.longitude : null
         }
       : null;
 
@@ -806,7 +986,9 @@
       ? {
           iata: fr.destination.iata_code || fr.destination.icao_code || '',
           icao: fr.destination.icao_code || '',
-          city: fr.destination.municipality || fr.destination.city || fr.destination.name || ''
+          city: fr.destination.municipality || fr.destination.city || fr.destination.name || '',
+          lat: Number.isFinite(fr.destination.latitude) ? fr.destination.latitude : null,
+          lon: Number.isFinite(fr.destination.longitude) ? fr.destination.longitude : null
         }
       : null;
 
@@ -823,6 +1005,7 @@
       manufacturer: ac?.manufacturer || '',
       registration: ac?.registration || '',
       owner: ac?.registered_owner || '',
+      photoUrl: sanitizeHttpsUrl(ac?.url_photo || ac?.url_photo_thumbnail) || '',
       callsignIata: fr?.callsign_iata || '',
       callsignIcao: fr?.callsign_icao || fr?.callsign || '',
       airlineName: fr?.airline?.name || '',
@@ -981,6 +1164,7 @@
         desc: 'Airbus A320-214',
         alt_baro: 6040,
         baro_rate: 2240,
+        nav_altitude_mcp: 12000,
         gs: 280,
         track: 294,
         squawk: '1000',
@@ -996,8 +1180,8 @@
           callsignIata: 'OS451',
           callsignIcao: 'AUA451',
           airlineName: 'Austrian Airlines',
-          origin: { iata: 'VIE', icao: 'LOWW', city: 'Wien' },
-          destination: { iata: 'LHR', icao: 'EGLL', city: 'London' },
+          origin: { iata: 'VIE', icao: 'LOWW', city: 'Wien', lat: 48.1103, lon: 16.5697 },
+          destination: { iata: 'LHR', icao: 'EGLL', city: 'London', lat: 51.47, lon: -0.4543 },
           midpoint: null
         }
       },
@@ -1009,6 +1193,7 @@
         desc: 'Boeing 777-300ER',
         alt_baro: 3020,
         baro_rate: -810,
+        nav_altitude_mcp: 2000,
         gs: 168,
         track: 308,
         squawk: '3412',
@@ -1024,8 +1209,8 @@
           callsignIata: 'EK127',
           callsignIcao: 'UAE127',
           airlineName: 'Emirates',
-          origin: { iata: 'DXB', icao: 'OMDB', city: 'Dubai' },
-          destination: { iata: 'VIE', icao: 'LOWW', city: 'Wien' },
+          origin: { iata: 'DXB', icao: 'OMDB', city: 'Dubai', lat: 25.2528, lon: 55.3644 },
+          destination: { iata: 'VIE', icao: 'LOWW', city: 'Wien', lat: 48.1103, lon: 16.5697 },
           midpoint: null
         }
       }
@@ -1049,6 +1234,9 @@
     const vRateFpm = typeof ac.baro_rate === 'number'
       ? ac.baro_rate
       : (typeof ac.geom_rate === 'number' ? ac.geom_rate : 0);
+    const targetAltFt = typeof ac.nav_altitude_mcp === 'number' && Number.isFinite(ac.nav_altitude_mcp)
+      ? ac.nav_altitude_mcp
+      : (typeof ac.nav_altitude_fms === 'number' && Number.isFinite(ac.nav_altitude_fms) ? ac.nav_altitude_fms : null);
     const gsKt = typeof ac.gs === 'number' ? ac.gs : null;
     const trackDeg = typeof ac.track === 'number' ? Math.round(ac.track) : null;
 
@@ -1067,10 +1255,15 @@
       icaoType: ac.t || cachedMeta?.icaoType || '',
       typeDesc: ac.desc || cachedMeta?.typeName || '',
       owner: ac.ownOp || cachedMeta?.owner || '',
-      category: ac.category || '',
+      category: String(ac.category || '').trim().toUpperCase(),
       squawk: ac.squawk || '—',
+      emergency: typeof ac.emergency === 'string' ? ac.emergency.trim().toLowerCase() : '',
+      dbFlags: Number.isInteger(ac.dbFlags) ? ac.dbFlags : 0,
+      lat: Number.isFinite(ac.lat) ? ac.lat : null,
+      lon: Number.isFinite(ac.lon) ? ac.lon : null,
       altFt,
       altMeters,
+      targetAltFt,
       vRateFpm,
       gsKt,
       trackDeg,
@@ -1282,6 +1475,7 @@
               desc: 'Airbus A320-214',
               alt_baro: 6040,
               baro_rate: 2240,
+              nav_altitude_mcp: 12000,
               gs: 280,
               track: 294,
               squawk: '1000',
@@ -1293,11 +1487,12 @@
               found: true,
               typeName: 'Airbus A320-214',
               icaoType: 'A320',
+              manufacturer: 'Airbus',
               registration: 'OE-LBZ',
               callsignIata: 'OS451',
               airlineName: 'Austrian Airlines',
-              origin: { iata: 'VIE', city: 'Wien' },
-              destination: { iata: 'LHR', city: 'London' }
+              origin: { iata: 'VIE', city: 'Wien', lat: 48.1103, lon: 16.5697 },
+              destination: { iata: 'LHR', city: 'London', lat: 51.47, lon: -0.4543 }
             },
             true
           )
@@ -1355,14 +1550,15 @@
       flight.callsign ||
       flight.registration ||
       flight.hex.toUpperCase();
-    const typeText = [flight.icaoType || flight.typeDesc, flight.registration]
+    const modelLabel = formatCompactModel(flight.typeDesc, flight.icaoType, flight.meta?.manufacturer);
+    const typeText = [modelLabel || flight.icaoType || flight.typeDesc, flight.registration]
       .filter(Boolean)
       .join(' · ');
     const routeText =
       flight.meta?.origin && flight.meta?.destination
         ? `${flight.meta.origin.iata} → ${flight.meta.destination.iata}`
         : 'Lokaler Überflug';
-    const thumbSrc = sanitizeHttpsUrl(flight.photo?.src) || null;
+    const thumbSrc = resolveDisplayPhoto(flight)?.src || null;
     const silhouetteKind = silhouetteKindForType(flight.icaoType, flight.category);
     const now = Date.now();
 
@@ -1555,14 +1751,34 @@
     const flightId = iataFlight || flight.callsign || flight.hex.toUpperCase();
     const airlineLabel = flight.meta?.airlineName || flight.owner || (iataFlight && flight.callsign ? flight.callsign : 'Privat / Unbekannt');
 
-    // Status row
+    // Status row & conditional badges (MIL / INT / emergency)
     dom.liveSourceTag.textContent = flight.isDemo ? 'DEMO' : 'LIVE';
     dom.liveSourceTag.dataset.demo = flight.isDemo ? 'true' : 'false';
     dom.phaseBadge.textContent = phaseMeta.badge;
     dom.phaseLabelDe.textContent = phaseMeta.de;
+    if (dom.statusBadges) {
+      const badges = getStatusBadges(flight);
+      const badgeSig = badges.map((b) => `${b.kind}:${b.text}`).join('|');
+      if (dom.statusBadges.dataset.sig !== badgeSig) {
+        dom.statusBadges.dataset.sig = badgeSig;
+        if (badges.length > 0) {
+          const nodes = badges.map((b) => {
+            const span = document.createElement('span');
+            span.className = `status-badge status-badge--${b.kind}`;
+            span.textContent = b.text;
+            return span;
+          });
+          dom.statusBadges.replaceChildren(...nodes);
+          dom.statusBadges.hidden = false;
+        } else {
+          dom.statusBadges.replaceChildren();
+          dom.statusBadges.hidden = true;
+        }
+      }
+    }
     dom.airspaceLabelActive.textContent = settings.locationName.toUpperCase();
 
-    // Route & Flight Path SVG
+    // Route & Flight Path SVG (real progress arc + distance + ETA when airport coords exist)
     const origin = flight.meta?.origin;
     const dest = flight.meta?.destination;
     if (origin && dest) {
@@ -1572,17 +1788,56 @@
       dom.originCity.textContent = origin.city || origin.iata;
       renderFlipCode(dom.destIata, dest.iata);
       dom.destCity.textContent = dest.city || dest.iata;
-      dom.routeArrowLabel.textContent = flight.meta?.midpoint?.iata
-        ? `VIA ${flight.meta.midpoint.iata}`
-        : 'DIREKTFLUG';
 
-      const t = phaseMeta.t;
-      const x = 14 + 392 * t;
-      const y = (1 - t) * (1 - t) * 50 + 2 * (1 - t) * t * 6 + t * t * 50;
-      dom.pathPlaneMarker.setAttribute(
-        'transform',
-        `translate(${x.toFixed(1)}, ${y.toFixed(1)}) rotate(${phaseMeta.angle})`
-      );
+      const progress = computeRouteProgress(flight);
+      if (progress) {
+        const arc = splitQuadraticArc(progress.markerT);
+        if (dom.pathArcFlown) {
+          dom.pathArcFlown.setAttribute('d', arc.flownD);
+        }
+        if (dom.pathArcRemain) {
+          dom.pathArcRemain.setAttribute('d', arc.remainD);
+          dom.pathArcRemain.hidden = false;
+        }
+        dom.pathPlaneMarker.setAttribute(
+          'transform',
+          `translate(${arc.x.toFixed(1)}, ${arc.y.toFixed(1)}) rotate(${arc.angleDeg.toFixed(1)})`
+        );
+
+        const distUnit = useAviation ? 'NM' : 'KM';
+        const flownVal = useAviation ? progress.flownKm / 1.852 : progress.flownKm;
+        const totalVal = useAviation ? progress.totalKm / 1.852 : progress.totalKm;
+        const distPart = `${fmtInt.format(Math.round(flownVal))} / ${fmtInt.format(Math.round(totalVal))} ${distUnit}`;
+        const parts = [];
+        if (flight.meta?.midpoint?.iata) {
+          parts.push(`VIA ${flight.meta.midpoint.iata}`);
+        }
+        parts.push(distPart);
+        if (progress.etaTime) {
+          parts.push(`ETA ~${progress.etaTime}`);
+        }
+        dom.routeArrowLabel.textContent = parts.join(' · ');
+        dom.routeArrowLabel.dataset.rich = 'true';
+      } else {
+        if (dom.pathArcFlown) {
+          dom.pathArcFlown.setAttribute('d', 'M 14 50 Q 210 6 406 50');
+        }
+        if (dom.pathArcRemain) {
+          dom.pathArcRemain.hidden = true;
+        }
+        dom.routeArrowLabel.textContent = flight.meta?.midpoint?.iata
+          ? `VIA ${flight.meta.midpoint.iata}`
+          : 'DIREKTFLUG';
+        dom.routeArrowLabel.dataset.rich = 'false';
+
+        const t = phaseMeta.t;
+        const x = 14 + 392 * t;
+        const y = (1 - t) * (1 - t) * 50 + 2 * (1 - t) * t * 6 + t * t * 50;
+        dom.pathPlaneMarker.setAttribute(
+          'transform',
+          `translate(${x.toFixed(1)}, ${y.toFixed(1)}) rotate(${phaseMeta.angle})`
+        );
+      }
     } else {
       dom.routeKnownBlock.hidden = true;
       dom.routeUnknownBlock.hidden = false;
@@ -1595,29 +1850,30 @@
         : 'Route nicht hinterlegt · Lokaler Überflug';
     }
 
-    // Aircraft Photo / Silhouette Fallback
+    // Aircraft Photo (Planespotters primary, adsbdb url_photo fallback) / Silhouette Fallback
     const silKind = silhouetteKindForType(flight.icaoType, flight.category);
     if (dom.silhouettePath.dataset.kind !== silKind) {
       dom.silhouettePath.dataset.kind = silKind;
       dom.silhouettePath.setAttribute('d', SILHOUETTE_PATHS[silKind] || SILHOUETTE_PATHS.jet);
     }
-    dom.fallbackTypeTag.textContent = flight.icaoType || 'SILHOUETTE';
+    const compactModel = formatCompactModel(flight.typeDesc, flight.icaoType, flight.meta?.manufacturer);
+    dom.fallbackTypeTag.textContent = compactModel || flight.icaoType || 'SILHOUETTE';
 
-    const photoSrc = sanitizeHttpsUrl(flight.photo?.src);
-    if (photoSrc && !failedThumbUrls.has(photoSrc)) {
-      if (dom.aircraftPhoto.dataset.srcLoaded !== photoSrc) {
+    const displayPhoto = resolveDisplayPhoto(flight);
+    if (displayPhoto) {
+      if (dom.aircraftPhoto.dataset.srcLoaded !== displayPhoto.src) {
         dom.aircraftPhoto.hidden = true;
         dom.aircraftFallback.hidden = false;
-        dom.aircraftPhoto.dataset.srcLoaded = photoSrc;
+        dom.aircraftPhoto.dataset.srcLoaded = displayPhoto.src;
         dom.aircraftPhoto.alt = `${flight.typeDesc || flight.icaoType || 'Flugzeug'} ${flight.registration || ''}`.trim();
-        dom.aircraftPhoto.src = photoSrc;
+        dom.aircraftPhoto.src = displayPhoto.src;
       } else if (dom.aircraftPhoto.complete && dom.aircraftPhoto.naturalWidth > 0) {
         dom.aircraftPhoto.hidden = false;
         dom.aircraftFallback.hidden = true;
       }
-      if (flight.photo.photographer) {
-        dom.photoCreditLink.textContent = `© ${flight.photo.photographer} · Planespotters`;
-        dom.photoCreditLink.href = sanitizeHttpsUrl(flight.photo.link) || 'https://www.planespotters.net/';
+      if (displayPhoto.creditText) {
+        dom.photoCreditLink.textContent = displayPhoto.creditText;
+        dom.photoCreditLink.href = displayPhoto.link;
         dom.photoCredit.hidden = false;
       } else {
         dom.photoCredit.hidden = true;
@@ -1634,10 +1890,19 @@
     dom.telFlight.textContent = flightId;
     dom.telAirline.textContent = airlineLabel;
 
-    dom.telType.textContent = flight.icaoType || flight.typeDesc || '—';
-    dom.telReg.textContent = flight.registration || (flight.icaoType ? 'REG —' : flight.typeDesc || 'REG —');
+    const categoryLabel = CATEGORY_LABELS[flight.category] || '';
+    if (dom.telCategory) {
+      if (categoryLabel) {
+        dom.telCategory.textContent = categoryLabel;
+        dom.telCategory.hidden = false;
+      } else {
+        dom.telCategory.hidden = true;
+      }
+    }
+    dom.telType.textContent = compactModel || '—';
+    dom.telReg.textContent = flight.registration || (compactModel ? 'REG —' : flight.typeDesc || 'REG —');
 
-    // Altitude + Vertical Rate
+    // Altitude + optional MCP Target Altitude (v-rate removed)
     if (flight.altFt != null) {
       dom.telAlt.textContent = useAviation
         ? `${fmtInt.format(Math.round(flight.altFt))} ft`
@@ -1646,23 +1911,25 @@
       dom.telAlt.textContent = '—';
     }
 
-    const fpm = flight.vRateFpm;
-    dom.telVrate.classList.remove('is-climb', 'is-descent');
-    if (Math.abs(fpm) < 60) {
-      dom.telVrate.textContent = useAviation ? '— 0 fpm' : '— 0,0 m/s';
-    } else if (fpm > 0) {
-      dom.telVrate.classList.add('is-climb');
-      dom.telVrate.textContent = useAviation
-        ? `▲ +${fmtInt.format(Math.round(fpm))} fpm`
-        : `▲ +${fmtDec1.format(fpm * 0.00508)} m/s`;
-    } else {
-      dom.telVrate.classList.add('is-descent');
-      dom.telVrate.textContent = useAviation
-        ? `▼ ${fmtInt.format(Math.round(fpm))} fpm`
-        : `▼ ${fmtDec1.format(fpm * 0.00508)} m/s`;
+    const showTargetAlt =
+      flight.targetAltFt != null &&
+      (flight.altFt == null || Math.abs(flight.targetAltFt - flight.altFt) >= 150);
+    if (dom.telTargetAlt) {
+      if (showTargetAlt) {
+        dom.telTargetAlt.textContent = useAviation
+          ? `ZIEL ${fmtInt.format(Math.round(flight.targetAltFt))} ft`
+          : `ZIEL ${fmtInt.format(Math.round(flight.targetAltFt * 0.3048))} m`;
+        dom.telTargetAlt.hidden = false;
+      } else {
+        dom.telTargetAlt.textContent = '';
+        dom.telTargetAlt.hidden = true;
+      }
+    }
+    if (dom.telAltLabel) {
+      dom.telAltLabel.textContent = showTargetAlt ? 'HÖHE / ZIEL' : 'HÖHE';
     }
 
-    // Speed + Track
+    // Speed + Ground Track (TRK)
     if (flight.gsKt != null) {
       dom.telSpeed.textContent = useAviation
         ? `${fmtInt.format(Math.round(flight.gsKt))} kt`
@@ -1670,18 +1937,23 @@
     } else {
       dom.telSpeed.textContent = '—';
     }
-    dom.telTrack.textContent = flight.trackDeg != null ? `HDG ${String(flight.trackDeg).padStart(3, '0')}°` : 'HDG —';
+    dom.telTrack.textContent = flight.trackDeg != null ? `TRK ${String(flight.trackDeg).padStart(3, '0')}°` : 'TRK —';
 
-    // Distance & Compass Bearing
+    // Distance & Compass Bearing (unchanged)
     const distValue = useAviation
       ? `${fmtDec1.format(flight.distanceKm / 1.852)} nm`
       : `${fmtDec1.format(flight.distanceKm)} km`;
     dom.telDist.textContent = `${distValue} ${flight.compass.arrow} ${flight.compass.label}`;
     dom.telBearing.textContent = `${flight.compass.deg}° PEILUNG`;
 
-    // Squawk & ICAO Hex
+    // Squawk & ICAO Hex (+ alert highlight for emergencies)
+    const emergencyInfo = getEmergencyInfo(flight.emergency, flight.squawk);
     dom.telSquawk.textContent = flight.squawk || '—';
-    dom.telHex.textContent = `HEX ${flight.hex.toUpperCase()}`;
+    dom.telSquawk.classList.toggle('is-alert', Boolean(emergencyInfo));
+    dom.telSquawkCell?.classList.toggle('is-alert', Boolean(emergencyInfo));
+    dom.telHex.textContent = emergencyInfo
+      ? `${emergencyInfo.shortLabel} · ${flight.hex.toUpperCase()}`
+      : `HEX ${flight.hex.toUpperCase()}`;
 
     // Footer & Rotation Pills
     const radiusDisplay = useAviation
@@ -2503,6 +2775,10 @@
       recordFailedThumbUrl(dom.aircraftPhoto.dataset.srcLoaded || dom.aircraftPhoto.src);
       dom.aircraftPhoto.hidden = true;
       dom.aircraftFallback.hidden = false;
+      const current = activeFlights.find((f) => f.hex === selectedHex);
+      if (current && resolveDisplayPhoto(current)) {
+        renderActiveFlight(current, false);
+      }
     });
 
     dom.lastThumbImg.addEventListener('error', () => {

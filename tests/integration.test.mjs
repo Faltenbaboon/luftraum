@@ -233,8 +233,15 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
   assert.equal(harness.getElementById('view-active').hidden, false);
   assert.equal(harness.getElementById('view-quiet').hidden, true);
   assert.equal(harness.getElementById('tel-flight').textContent, 'AUA451');
-  assert.equal(harness.getElementById('tel-type').textContent, 'A320');
+  assert.equal(harness.getElementById('tel-type').textContent, 'A320-214');
+  assert.equal(harness.getElementById('tel-category').textContent, 'LARGE');
+  assert.equal(harness.getElementById('tel-category').hidden, false);
   assert.equal(harness.getElementById('tel-reg').textContent, 'OE-LBZ');
+  assert.equal(harness.getElementById('tel-track').textContent, 'TRK 294°');
+  assert.equal(harness.getElementById('tel-alt-label').textContent, 'HÖHE');
+  assert.equal(harness.getElementById('tel-target-alt').hidden, true);
+  assert.match(harness.getElementById('tel-bearing').textContent, /^\d+° PEILUNG$/);
+  assert.equal(harness.getElementById('status-badges').hidden, true);
   assert.equal(harness.getElementById('tel-hex').textContent, 'HEX 4408DF');
 
   // Switch mock upstream payload for Poll #2 and trigger 12s timeout tick
@@ -248,9 +255,145 @@ test('E2E: web app polls local Worker proxy at 12s interval and renders live air
   assert.equal(mockAdsb.requests[1].url, '/v2/point/48.2077/16.3937/6');
 
   assert.equal(harness.getElementById('tel-flight').textContent, 'UAE127');
-  assert.equal(harness.getElementById('tel-type').textContent, 'B77W');
+  assert.equal(harness.getElementById('tel-type').textContent, '777-300ER');
+  assert.equal(harness.getElementById('tel-category').textContent, 'HEAVY');
   assert.equal(harness.getElementById('tel-reg').textContent, 'A6-EGO');
+  assert.equal(harness.getElementById('tel-track').textContent, 'TRK 308°');
   assert.equal(harness.getElementById('tel-hex').textContent, 'HEX 896210');
+  assert.equal(harness.runtimeErrors.length, 0);
+});
+
+test('E2E: flight details show route progress/ETA, MCP target alt without v-rate, MIL/7700 badges, and adsbdb photo fallback', async (t) => {
+  const staticSrv = await startStaticServer();
+  t.after(() => closeServer(staticSrv.server));
+  const pageOrigin = `http://localhost:${staticSrv.port}`;
+  const [html, appCode] = await Promise.all([
+    fetch(`${pageOrigin}/index.html`).then((r) => r.text()),
+    fetch(`${pageOrigin}/app.js`).then((r) => r.text())
+  ]);
+
+  let currentAc = [
+    {
+      hex: '4408df',
+      flight: 'AUA451',
+      r: 'OE-LBZ',
+      t: 'A320',
+      desc: 'Airbus A320-214',
+      alt_baro: 6040,
+      baro_rate: 2240,
+      nav_altitude_mcp: 12000,
+      gs: 280,
+      track: 294,
+      squawk: '1000',
+      category: 'A3',
+      lat: 48.2174,
+      lon: 16.3876
+    }
+  ];
+
+  const harness = createBrowserHarness({
+    html,
+    appCode,
+    pageUrl: `${pageOrigin}/index.html?proxy=http://127.0.0.1:8787`,
+    initialStorage: {
+      luftraum_settings_v1: JSON.stringify({ nightMode: 'day' })
+    },
+    interceptFetch: async (reqUrl, _init, logEntry) => {
+      if (!reqUrl.startsWith('http://127.0.0.1:8787/v2/point/')) return null;
+      logEntry.corsOk = true;
+      return new Response(JSON.stringify({ ac: currentAc, msg: 'ok', now: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': pageOrigin }
+      });
+    },
+    externalMocks: async (url) => {
+      if (url.hostname === 'api.adsbdb.com') {
+        if (url.pathname.includes('4408df')) {
+          return new Response(JSON.stringify({
+            response: {
+              aircraft: {
+                type: 'Airbus A320-214',
+                icao_type: 'A320',
+                manufacturer: 'Airbus',
+                registration: 'OE-LBZ',
+                url_photo: 'https://www.airport-data.com/images/aircraft/s/000/123/000123456.jpg'
+              },
+              flightroute: {
+                callsign_iata: 'OS451',
+                airline: { name: 'Austrian Airlines' },
+                origin: { iata_code: 'VIE', icao_code: 'LOWW', municipality: 'Wien', latitude: 48.1103, longitude: 16.5697 },
+                destination: { iata_code: 'LHR', icao_code: 'EGLL', municipality: 'London', latitude: 51.47, longitude: -0.4543 }
+              }
+            }
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+      }
+      if (url.hostname === 'api.planespotters.net') {
+        return new Response(JSON.stringify({ photos: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return null;
+    }
+  });
+  t.after(() => harness.destroy());
+
+  await harness.flushAsync();
+
+  // Route progress split arc + distance + ETA
+  assert.equal(harness.getElementById('path-arc-remain').hidden, false);
+  assert.equal(harness.getElementById('route-arrow-label').dataset.rich, 'true');
+  assert.match(harness.getElementById('route-arrow-label').textContent, /KM · ETA ~\d{2}:\d{2}$/);
+
+  // Compact model + category + target alt (no v-rate element) + unchanged bearing
+  assert.equal(harness.getElementById('tel-type').textContent, 'A320-214');
+  assert.equal(harness.getElementById('tel-category').textContent, 'LARGE');
+  assert.equal(harness.getElementById('tel-vrate'), null);
+  assert.equal(harness.getElementById('tel-alt-label').textContent, 'HÖHE / ZIEL');
+  assert.equal(harness.getElementById('tel-target-alt').hidden, false);
+  assert.match(harness.getElementById('tel-target-alt').textContent, /^ZIEL 3[\s.]658 m$/);
+  assert.match(harness.getElementById('tel-bearing').textContent, /^\d+° PEILUNG$/);
+
+  // adsbdb photo fallback loaded when Planespotters returned empty array
+  assert.equal(
+    harness.getElementById('aircraft-photo').src,
+    'https://www.airport-data.com/images/aircraft/s/000/123/000123456.jpg'
+  );
+  assert.equal(harness.getElementById('photo-credit').hidden, false);
+  assert.equal(harness.getElementById('photo-credit-link').textContent, '© airport-data.com · adsbdb');
+
+  // Switch to MIL + INT + 7700 emergency flight on next poll
+  currentAc = [
+    {
+      hex: '44f421',
+      flight: 'OSF21',
+      r: '8T-CA',
+      t: 'C130',
+      desc: 'Lockheed C-130K Hercules',
+      alt_baro: 3800,
+      nav_altitude_mcp: 3800,
+      gs: 190,
+      track: 112,
+      squawk: '7700',
+      emergency: 'general',
+      dbFlags: 3,
+      category: 'A5',
+      lat: 48.209,
+      lon: 16.41
+    }
+  ];
+  await harness.triggerTimeout(12000);
+
+  assert.equal(harness.getElementById('tel-type').textContent, 'C-130K');
+  assert.equal(harness.getElementById('tel-category').textContent, 'HEAVY');
+  // Target alt equals current alt -> secondary line stays hidden and label falls back to HÖHE
+  assert.equal(harness.getElementById('tel-target-alt').hidden, true);
+  assert.equal(harness.getElementById('tel-alt-label').textContent, 'HÖHE');
+  // Status badges show emergency + MIL + INT and squawk cell highlights alert
+  const badgesEl = harness.getElementById('status-badges');
+  assert.equal(badgesEl.hidden, false);
+  assert.deepEqual(badgesEl.children.map((c) => c.textContent), ['7700 NOTFALL', 'MIL', 'INT']);
+  assert.equal(harness.getElementById('tel-squawk-cell').classList.contains('is-alert'), true);
+  assert.equal(harness.getElementById('tel-hex').textContent, 'NOTFALL · 44F421');
   assert.equal(harness.runtimeErrors.length, 0);
 });
 
